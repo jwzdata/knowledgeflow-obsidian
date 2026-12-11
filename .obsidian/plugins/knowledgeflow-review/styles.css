@@ -28,3 +28,7 @@
 .kf-modal-row input { flex: 1; }
 .kf-modal-results { max-height: 380px; overflow-y: auto; margin-top: 10px; }
 .kf-modal-snippet { color: var(--text-muted); font-size: 12px; margin: 4px 0 8px; }
+.kf-errors { margin-bottom: 16px; }
+.kf-errors summary { cursor: pointer; }
+.kf-errors > div { margin-top: 12px; }
+.kf-status-note { color: var(--text-muted); }

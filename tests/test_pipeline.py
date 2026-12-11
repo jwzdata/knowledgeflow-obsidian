@@ -1,6 +1,8 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,8 +17,12 @@ from knowledgeflow.pipeline import (
     parse_feed,
     promote,
     render_dashboard,
+    run,
+    save_json,
     score_item,
+    sync,
 )
+from knowledgeflow.cli import main
 
 
 CONFIG = {
@@ -43,6 +49,62 @@ CONFIG = {
 
 
 class PipelineTest(unittest.TestCase):
+
+    def test_source_limit_queues_older_items_before_new_feed_entries(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        config["policy"]["max_items_per_source"] = 1
+        save_json(store.config_file, config)
+        def feed(names):
+            items = "".join(f"<item><title>{name}</title><link>https://example.test/{name}</link></item>" for name in names)
+            return f"<rss><channel>{items}</channel></rss>".encode()
+
+        with patch("knowledgeflow.pipeline._fetch", side_effect=[feed(["A", "B", "C"]), feed(["D"]), TimeoutError("offline"), feed(["D"])]):
+            self.assertEqual(sync(store)["deferred_candidates"], 2)
+            self.assertEqual(sync(store, offline=True)["deferred_candidates"], 2)
+            self.assertEqual(sync(store)["deferred_candidates"], 2)
+            failed = sync(store)
+            self.assertEqual(failed["source_errors"], 1)
+            self.assertEqual(failed["new_candidates"], 1)
+            self.assertEqual(failed["deferred_candidates"], 1)
+            self.assertEqual(sync(store)["deferred_candidates"], 0)
+        history = load_jsonl(store.data / "candidates.jsonl")
+        self.assertEqual([item["title"] for item in history], ["A", "B", "C", "D"])
+
+    def test_deferred_queue_keeps_entries_beyond_initial_scan_window(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        config["sources"][0]["max_items_per_run"] = 2
+        save_json(store.config_file, config)
+        items = [{"title": str(i), "url": f"https://example.test/{i}"} for i in range(60)]
+        with patch("knowledgeflow.pipeline.fetch_source_items", side_effect=[items, []]):
+            first = sync(store)
+            self.assertEqual((first["new_candidates"], first["deferred_candidates"]), (2, 58))
+            second = sync(store)
+            self.assertEqual((second["new_candidates"], second["deferred_candidates"]), (2, 56))
+
+    def test_four_digit_note_numbers_continue_after_999(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        folder = store.vault / self.candidate()["topic_directory"]
+        folder.mkdir(parents=True)
+        for number in (999, 1000):
+            (folder / f"{number}-existing.md").write_text("existing", "utf-8")
+        append_jsonl(store.data / "candidates.jsonl", [self.candidate()])
+        path = Path(promote(store)["items"][0]["path"])
+        self.assertTrue(path.name.startswith("1001-"))
+
+    def test_candidate_translations_survive_promotion(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        item = {**self.candidate(), "title_zh": "智能体框架", "summary_zh": "可搜索的中文摘要"}
+        append_jsonl(store.data / "candidates.jsonl", [item])
+        result = promote(store)
+        note = (store.vault / result["items"][0]["path"]).read_text("utf-8")
+        self.assertIn('title_zh: "智能体框架"', note)
+        self.assertIn('summary_zh: "可搜索的中文摘要"', note)
     def make_store(self):
         temp = tempfile.TemporaryDirectory()
         vault = Path(temp.name)
@@ -82,6 +144,38 @@ class PipelineTest(unittest.TestCase):
         atom = b"""<feed xmlns='http://www.w3.org/2005/Atom'><entry><title>Agent paper</title><link href='/paper'/><summary>New research</summary><updated>2026-07-21T12:00:00Z</updated></entry></feed>"""
         self.assertEqual(parse_feed(rss)[0]["title"], "AI update")
         self.assertEqual(parse_feed(atom, "https://example.test/feed")[0]["url"], "https://example.test/paper")
+        self.assertEqual(parse_feed(b"<rss><channel/></rss>"), [])
+        self.assertEqual(parse_feed(b"<rss><item><title>No link</title></item></rss>", "https://example.test/feed")[0]["url"], "")
+        with self.assertRaises(ValueError):
+            parse_feed(b"<html><body>Temporarily unavailable</body></html>")
+
+    def test_cli_reports_failed_sources_and_offline_preserves_last_online_state(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        args = ["knowledgeflow", "--vault", str(store.vault), "run"]
+        output = io.StringIO()
+        with patch("sys.argv", args), redirect_stdout(output):
+            with patch("knowledgeflow.pipeline._fetch", side_effect=TimeoutError("source timed out")):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(json.loads(output.getvalue())["sync"]["source_errors"], 1)
+        with patch("knowledgeflow.pipeline._fetch") as fetch:
+            result = run(store, offline=True, retry_rejected=True)
+        fetch.assert_not_called()
+        self.assertEqual(result["dashboard"]["source_check"]["latest_mode"], "offline")
+        self.assertEqual(result["dashboard"]["source_check"]["state"], "error")
+        self.assertEqual(result["health"]["source_errors"], 1)
+
+    def test_first_offline_run_keeps_legacy_online_status(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        save_json(store.data / "sync_latest.json", {
+            "ran_at": "2026-11-15T00:00:00+00:00", "offline": False, "source_errors": 0, "sources": 1,
+        })
+        report = run(store, offline=True)
+        self.assertEqual(report["health"]["source_check"]["state"], "ok")
+        self.assertEqual(report["dashboard"]["source_check"]["checked_at"], "2026-11-15T00:00:00+00:00")
 
     def test_extract_detail_summary_ignores_navigation_and_scripts(self):
         html = """
@@ -137,6 +231,20 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(report["generated_notes"], 1)
         self.assertTrue((store.vault / CONFIG["inbox_note"]).exists())
 
+    def test_health_requires_values_in_note_properties(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        (store.vault / "manual.md").write_text("# Code example\n```\nauto_ingested: true\n```\n", "utf-8")
+        (store.vault / "incomplete.md").write_text(
+            "\ufeff---\nauto_ingested: true\nsources: []\n---\n"
+            "candidate_id: something\nreview_status: unreviewed\nverification: source-only\n",
+            "utf-8",
+        )
+        report = health(store)
+        self.assertFalse(report["healthy"])
+        self.assertEqual(report["generated_notes"], 1)
+        self.assertEqual(len(report["metadata_errors"]), 4)
+
     def test_broad_source_requires_topic_keyword(self):
         temp, store = self.make_store()
         self.addCleanup(temp.cleanup)
@@ -170,6 +278,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual([row["decision"] for row in decisions[-2:]], ["requeued", "published"])
         self.assertEqual(load_jsonl(store.data / "candidates.jsonl")[0]["summary"], enriched)
 
+    def test_offline_skips_detail_fetch_and_deferred_retry_is_promoted_later(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        config["sources"][0]["detail_fallback"] = True
+        config["policy"]["max_promotions_per_run"] = 1
+        store.config_file.write_text(json.dumps(config), "utf-8")
+        first = self.candidate()
+        second = {**first, "id": "ki-fedcba9876543210", "summary": ""}
+        append_jsonl(store.data / "candidates.jsonl", [first, second])
+        append_jsonl(store.data / "decisions.jsonl", [{"candidate_id": second["id"], "decision": "rejected"}])
+        with patch("knowledgeflow.pipeline.fetch_detail_summary") as fetch:
+            offline = run(store, offline=True, retry_rejected=True)
+        fetch.assert_not_called()
+        self.assertFalse(offline["promote"]["retry_rejected"])
+        # Reset the fixture to a run with both a stronger pending item and an enriched retry.
+        (store.data / "decisions.jsonl").unlink()
+        (store.vault / offline["promote"]["items"][0]["path"]).unlink()
+        append_jsonl(store.data / "decisions.jsonl", [{"candidate_id": second["id"], "decision": "rejected"}])
+        enriched = "An official AI agent page explaining the evaluation framework and its intended use in sufficient detail."
+        with patch("knowledgeflow.pipeline.fetch_detail_summary", return_value=enriched):
+            report = promote(store, retry_rejected=True)
+        self.assertEqual(report["deferred"], 1)
+        self.assertEqual(render_dashboard(store)["pending"], 1)
+        self.assertEqual(promote(store)["items"][0]["id"], second["id"])
+
     def test_dry_run_simulates_sequential_numbers(self):
         temp, store = self.make_store()
         self.addCleanup(temp.cleanup)
@@ -183,6 +317,7 @@ class PipelineTest(unittest.TestCase):
         names = [Path(item["path"]).name for item in result["items"]]
         self.assertTrue(names[0].startswith("001-"))
         self.assertTrue(names[1].startswith("002-"))
+        self.assertFalse((store.vault / first["topic_directory"]).exists())
 
 
 if __name__ == "__main__":

@@ -18,6 +18,14 @@
 ./kb.sh health
 ```
 
+离线整理处理本地已有候选并更新收件箱和热缓存。即使同时传入 `--retry-rejected`，也会跳过详情页补抓。最近一次联网结果单独保存在 `.knowledgeflow/data/sync_online_latest.json`，离线整理后，收件箱仍会显示最近一次联网检查的时间和异常数。
+
+达到 `policy.max_items_per_source` 后，本轮扫描范围内剩余的新条目进入 `.knowledgeflow/data/deferred_sources.json`。下一次联网同步先处理积压，再处理新返回的条目。积压条目已经保存在本地，订阅轮转或暂时不可访问时仍可处理。收件箱显示「待续采」条数。
+
+检索会索引笔记属性 `title_zh` 和 `summary_zh` 中的已有译文。包含英文词或数字的查询按完整词命中数优先排序，同档继续使用原有 BM25 和可信度评分。
+
+来源检查和笔记检查分别报告结果。`sync` 或 `run` 遇到来源失败时会输出 JSON 并以退出码 `2` 结束，已抓到的候选仍可正常处理。`health` 或 `run` 发现笔记属性问题时以退出码 `1` 结束。桌面操作台通过「联网更新」或「离线整理」执行相同流程。
+
 ## macOS LaunchAgent
 
 将下面模板保存为 `~/Library/LaunchAgents/com.knowledgeflow.sync.plist`，把 `/ABS/PATH/TO/knowledgeflow-obsidian` 替换成仓库绝对路径：
@@ -48,6 +56,8 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>KNOWLEDGEFLOW_TRIGGER</key>
+    <string>scheduled</string>
     <key>PYTHONDONTWRITEBYTECODE</key>
     <string>1</string>
     <key>PYTHONUTF8</key>
@@ -81,11 +91,19 @@ launchctl print "gui/$(id -u)/com.knowledgeflow.sync" | rg 'state =|runs =|last 
 
 模型综合不是抓取和决策的前置条件。没有模型密钥时，应生成明确标记的自动证据草稿或隔离提案，不能把它们伪装成已核验的正式知识页。
 
+## 触发日志
+
+`run`、`sync` 和正式 `promote` 获得运行锁后，在 `.knowledgeflow/data/trigger_log.jsonl` 追加启动记录。可以用 `tail -n 10 .knowledgeflow/data/trigger_log.jsonl` 查看。每条包含 UTC 启动时间、命令、入口标签、执行 PID、父 PID、调用进程名称及是否离线。进程名按系统可见信息记录，无法读取时仍保留父 PID。
+
+- Obsidian 按钮和命令面板标记为 `obsidian-manual`。
+- 独立调度器可传入 `KNOWLEDGEFLOW_TRIGGER=scheduled`。没有入口标签的调用归为 `external`。
+- 启动记录用于追溯进程和入口。运行结果仍看各阶段报告。
+
 ## 健康检查建议
 
 至少关注以下指标：
 
-- `source_errors == 0`，且启用来源最近一次运行均为 `ok` 或 `unchanged`；
+- `source_check.state == "ok"`，且最近联网检查时间符合预期。首次联网前，状态为 `unchecked`；
 - `health.healthy == true`，自动文章的 `candidate_id`、`sources`、`review_status` 和 `verification` 字段完整；
 - `requeued` 只作为审计事件，不应被质量检查器当成未知决策；
 - 自动来源卡的路由率和吸收率持续提升，长期未路由卡片应进入主题治理，而不是无限堆积在收件箱。

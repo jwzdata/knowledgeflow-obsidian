@@ -6,32 +6,31 @@ const VIEW_TYPE = "knowledgeflow-dashboard";
 
 function runKbCli(vaultPath, command, args = []) {
   return new Promise((resolve, reject) => {
-    const script = path.join(vaultPath, "kb.sh");
-    const executable = process.platform === "win32" ? script : "/bin/bash";
-    const executableArgs = process.platform === "win32" ? [command, ...args] : [script, command, ...args];
+    const windows = process.platform === "win32";
+    const executable = windows ? "powershell.exe" : "/bin/bash";
+    const executableArgs = windows
+      ? ["-NoProfile", "-NonInteractive", "-File", path.join(vaultPath, "kb.ps1"), command, ...args]
+      : [path.join(vaultPath, "kb.sh"), command, ...args];
+    const env = { ...process.env, PYTHONUTF8: "1", KNOWLEDGEFLOW_TRIGGER: "obsidian-manual" };
+    if (process.platform === "darwin") {
+      env.PATH = ["/opt/homebrew/bin", "/usr/local/bin", env.PATH || "/usr/bin:/bin"].join(":");
+    }
     execFile(executable, executableArgs, {
       cwd: vaultPath,
       timeout: 180000,
       maxBuffer: 4 * 1024 * 1024,
-      env: {
-        ...process.env,
-        LANG: process.env.LANG || "zh_CN.UTF-8",
-        PYTHONUTF8: "1",
-      },
+      env,
     }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error((stderr || stdout || error.message).trim().slice(0, 320)));
+      const output = (stdout || "").trim();
+      // The CLI returns a report even when a source failed or validation found errors.
+      const hasRunReport = command === "run" && [1, 2].includes(error?.code) && output.startsWith("{");
+      if (error && !hasRunReport) {
+        reject(new Error((stderr || output || error.message).trim().split(/\r?\n/).at(-1).slice(0, 320)));
         return;
       }
-      resolve((stdout || "").trim());
+      resolve(output);
     });
   });
-}
-
-function parseJsonPayload(raw) {
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  return start >= 0 && end > start ? JSON.parse(raw.slice(start, end + 1)) : {};
 }
 
 class KnowledgeSearchModal extends Modal {
@@ -53,12 +52,13 @@ class KnowledgeSearchModal extends Modal {
 
     const execute = async () => {
       const q = (input.value || "").trim();
-      if (!q) return;
+      if (!q || btn.disabled) return;
+      btn.disabled = true;
       resultEl.empty();
       resultEl.createEl("p", { text: "正在跨库检索并校准可信等级…" });
       try {
-        const raw = await runKbCli(this.plugin.vaultPath(), "search", [q, "--limit", "10", "--json"]);
-        const payload = parseJsonPayload(raw);
+        const raw = await runKbCli(this.plugin.vaultPath(), "search", ["--limit", "10", "--json", "--", q]);
+        const payload = JSON.parse(raw);
         const results = Array.isArray(payload.results) ? payload.results : [];
         resultEl.empty();
         if (!results.length) {
@@ -68,7 +68,7 @@ class KnowledgeSearchModal extends Modal {
         const ul = resultEl.createEl("ul");
         for (const item of results) {
           const li = ul.createEl("li");
-          const link = li.createEl("a", { text: item.title || item.source, href: "#" });
+          const link = li.createEl("a", { text: item.title_zh || item.title || item.source, href: "#" });
           link.addEventListener("click", (evt) => {
             evt.preventDefault();
             this.close();
@@ -76,11 +76,14 @@ class KnowledgeSearchModal extends Modal {
           });
           const badges = (item.quality_labels || []).join(" / ") || item.status;
           li.createSpan({ text: ` [${badges} · ${item.score}]` });
-          if (item.summary) li.createEl("div", { text: item.summary.slice(0, 140), cls: "kf-modal-snippet" });
+          const excerpt = item.summary_zh || item.summary || item.snippet;
+          if (excerpt) li.createEl("div", { text: excerpt.slice(0, 140), cls: "kf-modal-snippet" });
         }
       } catch (err) {
         resultEl.empty();
         resultEl.createEl("p", { text: `检索失败：${err.message}` });
+      } finally {
+        btn.disabled = false;
       }
     };
 
@@ -112,16 +115,18 @@ class ProposalChallengeModal extends Modal {
     const resultEl = contentEl.createDiv({ cls: "kf-modal-results" });
 
     btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
       const proposal = (textarea.value || "").trim();
       if (!proposal) {
         new Notice("请先输入方案描述");
         return;
       }
+      btn.disabled = true;
       resultEl.empty();
       resultEl.createEl("p", { text: "正在扫描 ADR、合规边界与风险条目…" });
       try {
-        const raw = await runKbCli(this.plugin.vaultPath(), "challenge", [proposal, "--json"]);
-        const payload = parseJsonPayload(raw);
+        const raw = await runKbCli(this.plugin.vaultPath(), "challenge", ["--json", "--", proposal]);
+        const payload = JSON.parse(raw);
         const items = Array.isArray(payload.items) ? payload.items : [];
         resultEl.empty();
         if (!items.length) {
@@ -154,8 +159,68 @@ class ProposalChallengeModal extends Modal {
       } catch (err) {
         resultEl.empty();
         resultEl.createEl("p", { text: `对抗质询失败：${err.message}` });
+      } finally {
+        btn.disabled = false;
       }
     });
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
+class CandidateModal extends Modal {
+  constructor(plugin, view, title, source = "") {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.filter = view;
+    this.heading = title;
+    this.source = source;
+  }
+
+  async onOpen() {
+    this.contentEl.createEl("h3", { text: this.heading });
+    this.results = this.contentEl.createDiv({ cls: "kf-modal-results" });
+    await this.showPage(0);
+  }
+
+  async showPage(offset) {
+    this.results.empty();
+    this.results.createEl("p", { text: "正在读取候选记录…" });
+    try {
+      const args = ["--view", this.filter, "--offset", String(offset)];
+      if (this.source) args.push("--source", this.source);
+      const page = JSON.parse(await runKbCli(this.plugin.vaultPath(), "review", args));
+      this.results.empty();
+      if (!page.count) {
+        this.results.createEl("p", { text: "当前筛选下没有候选记录。" });
+        return;
+      }
+      const end = offset + page.results.length;
+      this.results.createEl("p", { text: `第 ${offset + 1}–${end} 条，共 ${page.count} 条` });
+      const list = this.results.createEl("ol", { attr: { start: String(offset + 1) } });
+      for (const row of page.results) {
+        const li = list.createEl("li");
+        if (row.path) {
+          const link = li.createEl("a", { text: row.title, href: "#" });
+          link.addEventListener("click", event => {
+            event.preventDefault();
+            this.close();
+            this.app.workspace.openLinkText(row.path, "", false);
+          });
+        } else if (/^https?:\/\//i.test(row.url)) {
+          li.createEl("a", { text: row.title, href: row.url, attr: { target: "_blank", rel: "noopener noreferrer" } });
+        } else {
+          li.createSpan({ text: row.title });
+        }
+        const state = { published: "已入库", rejected: "已过滤", pending: "待处理", requeued: "待重试" };
+        li.createEl("div", { text: `${row.source} · ${state[row.status] || row.status} · ${row.score} 分`, cls: "kf-modal-snippet" });
+      }
+      if (offset) this.results.createEl("button", { text: "上一页" }).addEventListener("click", () => this.showPage(Math.max(0, offset - 20)));
+      if (end < page.count) this.results.createEl("button", { text: "下一页" }).addEventListener("click", () => this.showPage(end));
+    } catch (error) {
+      this.results.empty();
+      this.results.createEl("p", { text: `候选记录读取失败：${error.message}` });
+    }
   }
 
   onClose() { this.contentEl.empty(); }
@@ -177,9 +242,24 @@ class KnowledgeFlowView extends ItemView {
   async readStatus() {
     try {
       const raw = await this.app.vault.adapter.read(".knowledgeflow/data/status.json");
-      return JSON.parse(raw);
+      const status = JSON.parse(raw);
+      if (!status || !Number.isInteger(status.candidates)) throw new Error("invalid status");
+      if (status.source_errors && status.source_check && !Array.isArray(status.source_check.errors)) {
+        // Older dashboard snapshots only included counts.
+        for (const file of ["sync_online_latest.json", "sync_latest.json"]) {
+          try {
+            const report = JSON.parse(await this.app.vault.adapter.read(`.knowledgeflow/data/${file}`));
+            if (!report.offline && report.ran_at === status.source_check.checked_at && Array.isArray(report.results)) {
+              status.source_check.errors = report.results.filter(row => row.status === "error");
+              break;
+            }
+          } catch (_) { /* The previous format may have no separate online report. */ }
+        }
+      }
+      this.lastStatus = status;
+      return status;
     } catch (_) {
-      return { candidates: 0, pending: 0, published: 0, rejected: 0, source_errors: 0 };
+      return { ...this.lastStatus, unavailable: true };
     }
   }
 
@@ -203,7 +283,8 @@ class KnowledgeFlowView extends ItemView {
     hero.createEl("p", { text: "固定来源筛选、非枢纽热缓存、双语混合检索与方案红队对抗质询。" });
 
     const actions = hero.createDiv({ cls: "kf-actions" });
-    this.button(actions, this.busy ? "正在运行…" : "运行完整流水线", "play", () => this.runPipeline("run"), true);
+    this.button(actions, this.busy ? "正在运行…" : "联网更新", "play", () => this.runPipeline(), true);
+    this.button(actions, "离线整理", "database", () => this.runPipeline(true));
     this.button(actions, "混合检索", "search", () => new KnowledgeSearchModal(this.plugin).open());
     this.button(actions, "方案对抗质询", "shield-alert", () => new ProposalChallengeModal(this.plugin).open());
     this.button(actions, "热启动上下文", "cpu", () => this.openPath("00-导航/01-智能体热启动上下文.md"));
@@ -211,19 +292,38 @@ class KnowledgeFlowView extends ItemView {
     this.button(actions, "打开收件箱", "inbox", () => this.openInbox());
     this.button(actions, "刷新", "refresh-cw", () => this.render());
 
+    const review = (filter, title, source = "") => new CandidateModal(this.plugin, filter, title, source).open();
+    this.button(actions, "今日入库", "calendar", () => review("today", "今日首次入库"));
+    this.button(actions, "高分待抽检", "list-checks", () => review("priority", "高分待抽检（75 分及以上）"));
+    if (status.unavailable) {
+      root.createEl("p", { text: this.lastStatus ? "状态暂不可读，显示上次结果。" : "暂无可读取的运行报告。", cls: "kf-status-note" });
+    }
+
     const grid = root.createDiv({ cls: "kf-stats" });
+    const sourceCheck = status.source_check;
     const cards = [
-      ["候选总数", status.candidates || 0, "inbox"],
-      ["待处理", status.pending || 0, "clock-3"],
-      ["已入库", status.published || 0, "file-check-2"],
-      ["已过滤", status.rejected || 0, "shield-x"],
-      ["来源异常", status.source_errors || 0, "triangle-alert"],
+      ["候选总数", status.candidates ?? "—", "inbox"],
+      ["待处理", status.pending ?? "—", "clock-3"],
+      ["已入库", status.published ?? "—", "file-check-2"],
+      ["已过滤", status.rejected ?? "—", "shield-x"],
+      ["来源异常", sourceCheck && sourceCheck.state !== "unchecked" ? status.source_errors : "—", "triangle-alert"],
     ];
     for (const [label, value, icon] of cards) {
       const card = grid.createDiv({ cls: "kf-stat" });
       setIcon(card.createSpan({ cls: "kf-stat-icon" }), icon);
       card.createEl("strong", { text: String(value) });
       card.createEl("span", { text: label });
+    }
+
+    if (sourceCheck?.errors?.length) {
+      const details = root.createEl("details", { cls: "kf-panel kf-errors" });
+      details.createEl("summary", { text: `查看 ${sourceCheck.errors.length} 个异常来源` });
+      for (const issue of sourceCheck.errors) {
+        const row = details.createDiv();
+        row.createEl("strong", { text: issue.title || issue.source_id });
+        row.createEl("p", { text: issue.error || "未记录错误原因" });
+        this.button(row, "查看历史条目", "list", () => review("all", issue.title || issue.source_id, issue.source_id));
+      }
     }
 
     const guide = root.createDiv({ cls: "kf-panel" });
@@ -233,17 +333,30 @@ class KnowledgeFlowView extends ItemView {
     list.createEl("li", { text: "草稿 (draft) 严格隔离于主检索外；待核验与自动来源卡携带证据边界提示。" });
     list.createEl("li", { text: "热缓存自动排除目录/MOC/模板枢纽，支持 Agent 1 次读取全库核心。" });
     list.createEl("li", { text: "新方案落地前可通过“方案对抗质询”匹配 ADR 与风控红线。" });
-    if (status.updated_at) guide.createEl("small", { text: `状态更新：${status.updated_at}` });
+    if (sourceCheck?.checked_at && sourceCheck.state !== "unchecked") {
+      const checkedAt = new Date(sourceCheck.checked_at).toLocaleString();
+      guide.createEl("small", { text: `最近联网检查 ${checkedAt} · ${sourceCheck.sources} 个来源` });
+    } else {
+      guide.createEl("small", { text: "尚无联网检查记录" });
+    }
+    if (sourceCheck?.latest_mode === "offline") guide.createEl("small", { text: "最近一次为离线整理" });
+    if (status.deferred_candidates > 0) {
+      guide.createEl("small", { text: `待续采 ${status.deferred_candidates} 条 · 下轮联网优先处理` });
+    }
   }
 
-  async runPipeline(command) {
+  async runPipeline(offline = false) {
     if (this.busy) return;
     this.busy = true;
-    await this.render();
-    new Notice("KnowledgeFlow 流水线已启动");
     try {
-      await runKbCli(this.plugin.vaultPath(), command, []);
-      new Notice("流水线与热缓存已更新");
+      await this.render();
+      new Notice(offline ? "KnowledgeFlow 开始离线整理" : "KnowledgeFlow 开始联网更新");
+      const report = JSON.parse(await runKbCli(this.plugin.vaultPath(), "run", offline ? ["--offline"] : []));
+      const issues = [];
+      if (report.sync.source_errors) issues.push(`${report.sync.source_errors} 个来源异常`);
+      if (!report.health.healthy) issues.push(`${report.health.metadata_errors.length} 项笔记检查异常`);
+      const summary = `新增 ${report.sync.new_candidates} 个候选，入库 ${report.promote.promoted} 篇`;
+      new Notice(issues.length ? `${summary} · ${issues.join("、")}` : summary, 10000);
     } catch (error) {
       console.error("KnowledgeFlow failed", error);
       new Notice(`运行失败：${error.message}`, 10000);
@@ -284,7 +397,7 @@ module.exports = class KnowledgeFlowPlugin extends Plugin {
       callback: async () => {
         await this.activateView();
         const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
-        if (leaves[0] && leaves[0].view.runPipeline) leaves[0].view.runPipeline("run");
+        if (leaves[0] && leaves[0].view.runPipeline) await leaves[0].view.runPipeline();
       },
     });
   }

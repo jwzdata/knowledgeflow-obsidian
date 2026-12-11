@@ -94,7 +94,7 @@
 
 ![Community plugins 设置页：受限模式关闭，KnowledgeFlow Review 已启用](docs/assets/obsidian-plugin-enabled.png)
 
-打开操作台后，点「打开收件箱」会打开 `20-知识流入/00-流水线收件箱.md`。侧栏数字来自 `.knowledgeflow/data/status.json`；还没跑过流水线、或离线跑完但没有新候选时，这些数是 0。
+操作台提供「联网更新」「离线整理」和最近一次联网来源检查。「打开收件箱」可查看 `20-知识流入/00-流水线收件箱.md`。侧栏数字来自 `.knowledgeflow/data/status.json`。首次联网前，来源异常数显示为「—」。
 
 ![流水线收件箱与 KnowledgeFlow 操作台](docs/assets/obsidian-inbox.png)
 
@@ -127,13 +127,16 @@ Windows 上 `PYTHONPATH` 的分隔符是分号。若原来已有值，应写成 
 .\kb.ps1 context-pack "CBAM 碳关税" --budget 2000
 ```
 
-桌面插件在 macOS / Linux 上通过 bash 调用 `kb.sh`。在 Windows 上，插件会直接把 `kb.sh` 当作可执行文件启动（`.obsidian/plugins/knowledgeflow-review/main.js` 的 `runKbCli`）。这条插件路径此处未验证。Windows 上请先用上面的 CLI。
+桌面插件在 macOS 和 Linux 上通过 Bash 调用 `kb.sh`，在 Windows 上通过 PowerShell 调用 `kb.ps1`。Windows 桌面端仍待实机验证。
 
 ## 常用命令
 
 | 命令 | 作用 |
 |---|---|
 | `./kb.sh run` | 执行 `sync -> promote -> render -> hot-cache -> health` 完整流水线 |
+| `./kb.sh review --view today` | 查看今天首次入库的候选。操作台也可查看 75 分及以上的待抽检笔记，以及异常来源的历史条目 |
+| `./kb.sh dataset-sync --source sse-cdfi-iron-freight` | 按需保存两条青岛进口航线的运费、计价单位、货量规格及对应原表 |
+| `./kb.sh dataset-query --source sse-cdfi-iron-freight` | 离线查询最近一次成功快照。支持 `--series`、`--period` 和 `--limit` |
 | `./kb.sh sync` | 只抓取并写入候选账本 |
 | `./kb.sh promote --retry-rejected` | 对被摘要门槛过滤的候选执行详情页补抓后重试并路由入库 |
 | `./kb.sh hot-cache` | 重建非枢纽 `00-导航/01-智能体热启动上下文.md` |

@@ -8,9 +8,11 @@ import json
 import os
 import re
 import ssl
+import tempfile
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -41,8 +43,7 @@ def load_json(path: Path, default: Any) -> Any:
 
 
 def save_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", "utf-8")
+    _replace_text(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -64,10 +65,19 @@ def append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 def save_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     """Atomically rewrite a JSONL ledger after deterministic enrichment."""
 
+    _replace_text(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
+
+
+def _replace_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text("".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows), "utf-8")
-    temporary.replace(path)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def canonical_url(value: str) -> str:
@@ -176,6 +186,8 @@ def _child_text(node: ET.Element, names: set[str]) -> str:
 
 def parse_feed(payload: bytes, base_url: str = "") -> list[dict[str, str]]:
     root = ET.fromstring(payload)
+    if _local(str(root.tag)) not in {"rss", "rdf", "feed"}:
+        raise ValueError(f"Unsupported feed root: {_local(str(root.tag))}")
     rows: list[dict[str, str]] = []
     for node in root.iter():
         kind = _local(str(node.tag))
@@ -190,7 +202,7 @@ def parse_feed(payload: bytes, base_url: str = "") -> list[dict[str, str]]:
                         break
         rows.append({
             "title": plain_text(_child_text(node, {"title"}), 260),
-            "url": canonical_url(urllib.parse.urljoin(base_url, link)),
+            "url": canonical_url(urllib.parse.urljoin(base_url, link)) if link else "",
             "summary": plain_text(_child_text(node, {"description", "summary", "content", "encoded"})),
             "published_at": _child_text(node, {"pubdate", "published", "updated", "date"}),
         })
@@ -251,11 +263,51 @@ class Store:
             raise ValueError(f"Invalid or missing config: {self.config_file}")
         return config
 
+    @contextmanager
+    def lock_updates(self):
+        """Serialize CLI writers that share the candidate ledger and deferred queue."""
+        self.data.mkdir(parents=True, exist_ok=True)
+        with (self.data / "pipeline.lock").open("a+b") as handle:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-def _fetch(url: str, timeout: int = 25, *, accept: str = "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9") -> bytes:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RuntimeError("KnowledgeFlow is already updating this vault") from error
+            yield
+
+
+def _fetch(url: str, timeout: int = 25, *, max_bytes: int = 8_000_000, accept: str = "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9") -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
     with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context()) as response:
-        return response.read(4_000_000)
+        payload = response.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            raise ValueError(f"Source response exceeds {max_bytes} bytes")
+        return payload
+
+
+def fetch_source_items(source: dict[str, Any]) -> list[dict[str, str]]:
+    url = source["url"]
+    if source.get("kind") == "official_index":
+        from .official_indexes import READERS, fetch_filings
+
+        parser = source["parser"]
+        if parser not in READERS:
+            raise ValueError(f"Unsupported official index: {parser}")
+        payload = fetch_filings(source) if parser == "cninfo-filings" else _fetch(url, accept="application/json, text/html;q=0.9")
+        items = READERS[parser](payload, source)
+    else:
+        items = parse_feed(_fetch(url), url)
+    if pattern := source.get("include_pattern"):
+        allowed = re.compile(pattern)
+        items = [item for item in items if allowed.search(item["url"])]
+    return items
 
 
 def fetch_detail_summary(url: str, timeout: int = 15, limit: int = 1600) -> str:
@@ -335,78 +387,141 @@ def score_item(item: dict[str, str], source: dict[str, Any], keyword_hits: list[
     return {"overall": overall, "authority": authority, "relevance": round(relevance, 1), "freshness": freshness, "structured": round(structured, 1), "keyword_hits": keyword_hits}
 
 
+def _candidate_from_feed(item: dict[str, Any], entry: dict[str, Any],
+                         source: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    topic, hits = _topic_for(item, source, config)
+    return {
+        "id": entry["id"],
+        "status": "pending",
+        "title": item["title"],
+        "url": item["url"],
+        "summary": item.get("summary", ""),
+        "published_at": normalized_date(item.get("published_at", "")),
+        "publication_date_basis": item.get("publication_date_basis") or ("feed-reported" if item.get("published_at") else "unknown"),
+        "discovered_at": entry["discovered_at"],
+        "source_id": source["id"],
+        "source_title": source["title"],
+        "source_authority": source["authority"],
+        "source_tier": source.get("tier", "C"),
+        "topic_id": topic["id"],
+        "topic_title": topic["title"],
+        "topic_directory": topic["directory"],
+        "tags": source.get("tags", []),
+        "quality": score_item(item, source, hits, config),
+    }
+
+
 def sync(store: Store, *, offline: bool = False) -> dict[str, Any]:
     config = store.config()
-    existing = load_jsonl(store.data / "candidates.jsonl")
+    ledger = store.data / "candidates.jsonl"
+    existing = load_jsonl(ledger)
     seen = {row.get("id") for row in existing}
+    deferred_path = store.data / "deferred_sources.json"
+    deferred = load_json(deferred_path, {})
     new_rows: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     detail_fallbacks = 0
     detail_failures = 0
-    for source in config["sources"]:
-        if not source.get("active", True):
-            continue
-        result = {"source_id": source["id"], "title": source["title"], "status": "offline" if offline else "pending", "new": 0}
+    active_sources = [source for source in config["sources"] if source.get("active", True)]
+    global_limit = int(config["policy"].get("max_items_per_source", 8))
+    for source in active_sources:
+        source_id = source["id"]
+        result = {"source_id": source_id, "title": source["title"], "status": "offline" if offline else "pending", "new": 0}
         if offline:
             results.append(result)
             continue
+
+        limit = min(global_limit, int(source.get("max_items_per_run", global_limit)))
+        pending = {entry["id"]: entry for entry in deferred.get(source_id, [])}
         try:
-            items = parse_feed(_fetch(source["url"]), source["url"])
-            limit = int(config["policy"].get("max_items_per_source", 8))
-            for item in items[: max(20, limit * 5)]:
+            items = fetch_source_items(source)
+            discovered_at = utc_now()
+            for item in items:
                 url = item.get("url", "")
                 if not url or not item.get("title"):
                     continue
                 candidate_id = "ki-" + hashlib.sha256(url.encode()).hexdigest()[:16]
+                if candidate_id not in seen:
+                    pending.setdefault(candidate_id, {
+                        "id": candidate_id, "item": item, "discovered_at": discovered_at,
+                    })
+            result.update(status="ok", items=len(items))
+        except Exception as exc:
+            result.update(status="error", error=f"{type(exc).__name__}: {exc}"[:300])
+
+        # Process old deferred entries first, including when the feed is unavailable.
+        try:
+            for candidate_id, entry in list(pending.items()):
                 if candidate_id in seen:
+                    del pending[candidate_id]
                     continue
-                item, detail_status = _enrich_item_summary(item, source, config)
-                if detail_status == "enriched":
-                    detail_fallbacks += 1
-                elif detail_status == "failed":
-                    detail_failures += 1
-                topic, hits = _topic_for(item, source, config)
-                quality = score_item(item, source, hits, config)
-                row = {
-                    "id": candidate_id,
-                    "status": "pending",
-                    "title": item["title"],
-                    "url": url,
-                    "summary": item.get("summary", ""),
-                    "published_at": normalized_date(item.get("published_at", "")),
-                    "discovered_at": utc_now(),
-                    "source_id": source["id"],
-                    "source_title": source["title"],
-                    "source_authority": source["authority"],
-                    "source_tier": source.get("tier", "C"),
-                    "topic_id": topic["id"],
-                    "topic_title": topic["title"],
-                    "topic_directory": topic["directory"],
-                    "tags": source.get("tags", []),
-                    "quality": quality,
-                }
-                new_rows.append(row)
-                seen.add(candidate_id)
-                result["new"] += 1
                 if result["new"] >= limit:
                     break
-            result.update({"status": "ok", "items": len(items)})
+                item, detail_status = _enrich_item_summary(entry["item"], source, config)
+                row = _candidate_from_feed(item, entry, source, config)
+                detail_fallbacks += detail_status == "enriched"
+                detail_failures += detail_status == "failed"
+                new_rows.append(row)
+                seen.add(candidate_id)
+                del pending[candidate_id]
+                result["new"] += 1
         except Exception as exc:
-            result.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
+            result.update(status="error", error=f"{type(exc).__name__}: {exc}"[:300])
+
+        if pending:
+            deferred[source_id] = list(pending.values())
+        else:
+            deferred.pop(source_id, None)
+        result["deferred_candidates"] = len(pending)
         results.append(result)
-    append_jsonl(store.data / "candidates.jsonl", new_rows)
+
+    if new_rows:
+        save_jsonl(ledger, [*existing, *new_rows])
+    if not offline and (deferred or deferred_path.exists()):
+        save_json(deferred_path, deferred)
     report = {
         "ran_at": utc_now(),
         "offline": offline,
         "sources": len(results),
         "source_errors": sum(r["status"] == "error" for r in results),
         "new_candidates": len(new_rows),
+        "deferred_candidates": sum(
+            len(deferred.get(source["id"], [])) for source in active_sources
+        ),
         "detail_fallbacks": detail_fallbacks,
         "detail_failures": detail_failures,
         "results": results,
     }
-    save_json(store.data / "sync_latest.json", report)
+    latest_path = store.data / "sync_latest.json"
+    online_path = store.data / "sync_online_latest.json"
+    if not offline:
+        save_json(online_path, report)
+    elif not online_path.exists():
+        previous = load_json(latest_path, {})
+        if previous.get("offline") is False:
+            save_json(online_path, previous)
+    save_json(latest_path, report)
     return report
+
+
+def _source_status(store: Store) -> dict[str, Any]:
+    latest = load_json(store.data / "sync_latest.json", {})
+    online = load_json(store.data / "sync_online_latest.json", {})
+    if not online and latest.get("offline") is False:
+        online = latest
+    errors = online.get("source_errors", 0)
+    state = "error" if errors else "ok" if online.get("sources") else "unchecked"
+    return {
+        "source_errors": errors,
+        "deferred_candidates": latest.get("deferred_candidates", online.get("deferred_candidates", 0)),
+        "source_check": {
+            "errors": [row for row in online.get("results", []) if row.get("status") == "error"],
+            "state": state,
+            "checked_at": online.get("ran_at"),
+            "sources": online.get("sources", 0),
+            "latest_mode": "offline" if latest.get("offline") else "online" if latest else None,
+        },
+    }
 
 
 def _decisions(store: Store) -> dict[str, dict[str, Any]]:
@@ -419,7 +534,7 @@ def _decisions(store: Store) -> dict[str, dict[str, Any]]:
 def _next_number(directory: Path) -> int:
     numbers = []
     for path in directory.glob("*.md"):
-        match = re.match(r"(\d{3})-", path.name)
+        match = re.match(r"(\d{3,})-", path.name)
         if match:
             numbers.append(int(match.group(1)))
     return max(numbers, default=0) + 1
@@ -434,12 +549,17 @@ def render_note(candidate: dict[str, Any], number: int) -> str:
     title = candidate["title"]
     summary = candidate.get("summary") or "订阅源未提供摘要，请打开原文核验后再引用。"
     quality = candidate["quality"]
+    date_label = "登记更新日" if candidate.get("publication_date_basis") == "registry-update-reported" else "来源发布日期"
     tags = list(dict.fromkeys([*candidate.get("tags", []), "自动入库", "来源卡", candidate["topic_id"]]))
+    translations = "".join(
+        f"{key}: {_yaml_string(candidate[key])}\n"
+        for key in ("title_zh", "summary_zh") if candidate.get(key)
+    )
     return f'''---
 id: "kf-{candidate['id'].removeprefix('ki-')}"
 title: {_yaml_string(f'[{stamp}] {title}')}
 summary: {_yaml_string(summary[:280])}
-type: "reference"
+{translations}type: "reference"
 status: "published"
 created: "{today()}"
 updated: "{today()}"
@@ -456,6 +576,7 @@ review_status: "unreviewed"
 knowledge_status: "evidence-only"
 candidate_id: "{candidate['id']}"
 source_feed: "{candidate['source_id']}"
+publication_date_basis: {_yaml_string(candidate.get("publication_date_basis", "feed-reported" if candidate.get("published_at") else "unknown"))}
 tags: {json.dumps(tags, ensure_ascii=False)}
 sources: [{_yaml_string(candidate['url'])}]
 ---
@@ -486,7 +607,7 @@ sources: [{_yaml_string(candidate['url'])}]
 
 - 原文：[{title}]({candidate['url']})
 - 来源栏目：{candidate['source_title']}
-- 发布日期：{candidate.get('published_at') or '订阅源未提供'}
+- {date_label}：{candidate.get('published_at') or '来源未提供'}
 - 自动发现：{candidate['discovered_at']}
 - 候选 ID：`{candidate['id']}`
 '''
@@ -503,9 +624,9 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
     candidates: list[dict[str, Any]] = []
     retry_events: list[dict[str, Any]] = []
     changed_candidates = False
-    for row in candidate_rows:
+    for index, row in enumerate(candidate_rows):
         prior = decisions.get(row["id"])
-        if prior is None:
+        if prior is None or prior.get("decision") == "requeued":
             candidates.append(row)
             continue
         if not retry_rejected or prior.get("decision") != "rejected":
@@ -515,7 +636,7 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
         if detail_status == "enriched":
             candidates.append(enriched)
             retry_events.append({"candidate_id": row["id"], "decision": "requeued", "mode": "auto-retry", "reason": "自动补抓详情页摘要后重试", "decided_at": utc_now()})
-            candidate_rows[candidate_rows.index(row)] = enriched
+            candidate_rows[index] = enriched
             changed_candidates = True
     candidates.sort(key=lambda row: row.get("quality", {}).get("overall", 0), reverse=True)
     limit = int(policy.get("max_promotions_per_run", 24))
@@ -539,7 +660,6 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
         if len(promoted) >= limit:
             continue
         directory = store.vault / candidate["topic_directory"]
-        directory.mkdir(parents=True, exist_ok=True)
         directory_key = directory.as_posix()
         if directory_key not in next_numbers:
             next_numbers[directory_key] = _next_number(directory)
@@ -548,6 +668,7 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
         stamp = candidate.get("published_at") or today()
         relative = Path(candidate["topic_directory"]) / f"{number:03d}-{stamp}-{slug(candidate['title'])}.md"
         if not dry_run:
+            directory.mkdir(parents=True, exist_ok=True)
             (store.vault / relative).write_text(render_note(candidate, number), "utf-8")
         promoted.append({"id": candidate["id"], "title": candidate["title"], "path": relative.as_posix(), "score": candidate["quality"]["overall"]})
         decision_rows.append({"candidate_id": candidate["id"], "decision": "published", "path": relative.as_posix(), "decided_at": utc_now()})
@@ -577,13 +698,21 @@ def render_dashboard(store: Store) -> dict[str, Any]:
     decisions = _decisions(store)
     published = [row for row in decisions.values() if row.get("decision") == "published"]
     rejected = [row for row in decisions.values() if row.get("decision") == "rejected"]
-    pending = [row for row in candidates if row["id"] not in decisions]
-    sync_report = load_json(store.data / "sync_latest.json", {})
+    pending = [row for row in candidates if decisions.get(row["id"], {}).get("decision") in {None, "requeued"}]
+    source_status = _source_status(store)
+    source_check = source_status["source_check"]
+    source_summary = "尚无联网检查记录"
+    if source_check["state"] != "unchecked":
+        source_summary = f"{source_status['source_errors']} / {source_check['sources']} 异常（{source_check['checked_at']}）"
+    if source_check["latest_mode"] == "offline":
+        source_summary += " · 最近一次为离线运行"
+    if source_status["deferred_candidates"]:
+        source_summary += f" · 待续采 {source_status['deferred_candidates']} 条"
     lines = [
         "---", "type: dashboard", f'updated: "{today()}"', "---", "", "# 知识流入流水线", "",
         "> [!INFO] 使用方式", "> 点击左侧丝带的 **KnowledgeFlow** 图标，或在终端运行 `./kb.sh run`。自动文章直接进入对应主题目录，并保留来源与删除防回流标记。", "",
         "## 当前状态", "",
-        f"- 候选总数：**{len(candidates)}**", f"- 待处理：**{len(pending)}**", f"- 已自动入库：**{len(published)}**", f"- 已过滤：**{len(rejected)}**", f"- 来源异常：**{sync_report.get('source_errors', 0)}**", "",
+        f"- 候选总数：**{len(candidates)}**", f"- 待处理：**{len(pending)}**", f"- 已自动入库：**{len(published)}**", f"- 已过滤：**{len(rejected)}**", f"- 来源检查：{source_summary}", "",
         "## 最近自动入库", "",
     ]
     recent = list(reversed(published[-20:]))
@@ -595,27 +724,36 @@ def render_dashboard(store: Store) -> dict[str, Any]:
     target = store.vault / config["inbox_note"]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", "utf-8")
-    status = {"updated_at": utc_now(), "candidates": len(candidates), "pending": len(pending), "published": len(published), "rejected": len(rejected), "source_errors": sync_report.get("source_errors", 0), "inbox_note": config["inbox_note"]}
+    status = {"updated_at": utc_now(), "candidates": len(candidates), "pending": len(pending), "published": len(published), "rejected": len(rejected), "inbox_note": config["inbox_note"], **source_status}
     save_json(store.data / "status.json", status)
     return status
 
 
 def health(store: Store) -> dict[str, Any]:
-    config = store.config()
+    from .agent_tools import field_list, field_str, parse_fields, split_frontmatter
+
+    store.config()
     errors: list[str] = []
     generated = 0
     for path in store.vault.rglob("*.md"):
-        if any(part.startswith(".") for part in path.relative_to(store.vault).parts):
+        relative = path.relative_to(store.vault)
+        if any(part.startswith(".") for part in relative.parts):
             continue
-        text = path.read_text("utf-8")
-        if "auto_ingested: true" not in text:
+        try:
+            frontmatter, _ = split_frontmatter(path.read_text("utf-8-sig"))
+        except (OSError, UnicodeError) as error:
+            errors.append(f"{relative} unreadable ({type(error).__name__})")
+            continue
+        fields = parse_fields(frontmatter)
+        if fields.get("auto_ingested") is not True:
             continue
         generated += 1
-        for field in ("candidate_id:", "sources:", "review_status:", "verification:"):
-            if field not in text:
-                errors.append(f"{path.relative_to(store.vault)} missing {field[:-1]}")
-    status = load_json(store.data / "status.json", {})
-    report = {"checked_at": utc_now(), "healthy": not errors, "generated_notes": generated, "metadata_errors": errors, "source_errors": status.get("source_errors", 0)}
+        for field in ("candidate_id", "review_status", "verification"):
+            if not field_str(fields, field).strip():
+                errors.append(f"{relative} missing {field}")
+        if not field_list(fields, "sources"):
+            errors.append(f"{relative} missing sources")
+    report = {"checked_at": utc_now(), "healthy": not errors, "generated_notes": generated, "metadata_errors": errors, **_source_status(store)}
     save_json(store.data / "health_latest.json", report)
     return report
 
@@ -624,7 +762,7 @@ def run(store: Store, *, offline: bool = False, retry_rejected: bool = False) ->
     from .agent_tools import build_hot_cache
 
     sync_report = sync(store, offline=offline)
-    promote_report = promote(store, retry_rejected=retry_rejected)
+    promote_report = promote(store, retry_rejected=retry_rejected and not offline)
     dashboard = render_dashboard(store)
     hot_cache = build_hot_cache(store)
     health_report = health(store)

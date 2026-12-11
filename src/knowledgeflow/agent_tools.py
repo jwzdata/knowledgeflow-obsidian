@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -209,16 +211,14 @@ def field_list(fields: dict[str, Any], key: str) -> list[str]:
 def iter_vault_markdown(vault: Path) -> list[Path]:
     """Iterate substantive and hub Markdown files inside a vault, excluding repo tooling files."""
     files: list[Path] = []
-    for path in sorted(vault.rglob("*.md")):
-        rel = path.relative_to(vault)
-        parts = rel.parts
-        if any(part.startswith(".") for part in parts):
-            continue
-        if parts[0] in EXCLUDE_TOP_DIRS:
-            continue
-        if len(parts) == 1 and path.name in EXCLUDE_ROOT_DOCS:
-            continue
-        files.append(path)
+    for directory, subdirs, names in os.walk(vault):
+        root = Path(directory)
+        subdirs[:] = [d for d in subdirs if not d.startswith(".") and (root != vault or d not in EXCLUDE_TOP_DIRS)]
+        for name in names:
+            if name.startswith(".") or not name.endswith(".md") or (root == vault and name in EXCLUDE_ROOT_DOCS):
+                continue
+            files.append(root / name)
+    files.sort()
     return files
 
 
@@ -261,26 +261,25 @@ def extract_snippet(body: str, query_tokens: list[str], limit: int = 240) -> str
     return " ".join(lines)[:limit]
 
 
-def extract_tokens(text: str) -> list[str]:
-    """Tokenize bilingual text into lowercase ASCII words and CJK unigrams/bigrams."""
-    raw = re.findall(r"[A-Za-z0-9_+-]{2,}|[\u4e00-\u9fff]+", (text or "").lower())
-    out: list[str] = []
-    for item in raw:
-        if item in STOP_TOKENS:
+def _tokens(text: str):
+    """Yield occurrences; repeated document terms contribute to BM25 frequency."""
+    for token in re.findall(r"[a-z0-9_+-]{2,}|[\u4e00-\u9fff]+", _normalize_search_text(text)):
+        if token in STOP_TOKENS:
             continue
-        if re.match(r"^[\u4e00-\u9fff]+$", item):
-            if len(item) >= 2 and item not in out:
-                out.append(item)
-            for i in range(len(item) - 1):
-                bg = item[i : i + 2]
-                if bg not in STOP_TOKENS and bg not in out:
-                    out.append(bg)
-            if len(item) == 1 and item not in out:
-                out.append(item)
-        else:
-            if item not in out:
-                out.append(item)
-    return out
+        yield token
+        if len(token) > 2 and "\u4e00" <= token[0] <= "\u9fff":
+            for i in range(len(token) - 1):
+                pair = token[i:i + 2]
+                if pair not in STOP_TOKENS:
+                    yield pair
+
+
+def extract_tokens(text: str) -> list[str]:
+    return list(dict.fromkeys(_tokens(text)))
+
+
+def _normalize_search_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).lower()
 
 
 def _synonym_groups(config: dict[str, Any]) -> list[tuple[list[str], list[str]]]:
@@ -297,7 +296,7 @@ def expand_query_tokens(query: str, config: dict[str, Any]) -> list[tuple[str, f
     if not base_tokens:
         return []
     weights: dict[str, float] = {tok: 1.0 for tok in base_tokens}
-    lower_q = query.lower()
+    lower_q = _normalize_search_text(query)
     for triggers, targets in _synonym_groups(config):
         hit_a = any(t in lower_q for t in triggers)
         hit_b = any(t in lower_q for t in targets)
@@ -349,23 +348,13 @@ def resolve_wikilink(
     return None
 
 
-def _build_graph_maps(vault: Path) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], dict[str, set[str]], int]:
-    """Scan all vault markdown notes and build non-hub semantic connectivity maps."""
-    paths = iter_vault_markdown(vault)
+def _read_vault_notes(vault: Path) -> dict[str, dict[str, Any]]:
     notes: dict[str, dict[str, Any]] = {}
-    by_rel: dict[str, str] = {}
-    by_stem: dict[str, list[str]] = defaultdict(list)
-
-    for path in paths:
+    for path in iter_vault_markdown(vault):
         rel = path.relative_to(vault).as_posix()
-        raw = path.read_text("utf-8", errors="ignore")
+        raw = path.read_text("utf-8-sig", errors="ignore")
         fm, body = split_frontmatter(raw)
         fields = parse_fields(fm)
-        stem = path.stem
-        rel_no_ext = rel[:-3]
-        by_rel[rel_no_ext] = rel
-        by_rel[rel] = rel
-        by_stem[stem].append(rel)
         notes[rel] = {
             "path": path,
             "rel": rel,
@@ -378,6 +367,18 @@ def _build_graph_maps(vault: Path) -> tuple[dict[str, dict[str, Any]], dict[str,
             "rag_priority": field_str(fields, "rag_priority", "primary"),
             "bookkeeping": is_bookkeeping(rel, fields),
         }
+    return notes
+
+
+def _build_graph_maps(vault: Path) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], dict[str, set[str]], int]:
+    """Build non-hub semantic connectivity maps from the vault's Markdown notes."""
+    notes = _read_vault_notes(vault)
+    by_rel: dict[str, str] = {}
+    by_stem: dict[str, list[str]] = defaultdict(list)
+    for rel, info in notes.items():
+        by_rel[rel[:-3]] = rel
+        by_rel[rel] = rel
+        by_stem[info["path"].stem].append(rel)
 
     sem_out: dict[str, set[str]] = defaultdict(set)
     sem_in: dict[str, set[str]] = defaultdict(set)
@@ -401,15 +402,21 @@ def _build_graph_maps(vault: Path) -> tuple[dict[str, dict[str, Any]], dict[str,
 
 def search_vault(store: Store, query: str, limit: int = 12) -> dict[str, Any]:
     """Run zero-dependency quality-aware BM25 + synonym search across the vault."""
-    config = _load_config(store)
-    weighted_terms = expand_query_tokens(query, config)
+    weighted_terms = expand_query_tokens(query, _load_config(store))
+    return _search_notes(_read_vault_notes(store.vault) if weighted_terms else {}, query, weighted_terms, limit)
+
+
+def _search_notes(notes: dict[str, dict[str, Any]], query: str, weighted_terms: list[tuple[str, float]], limit: int) -> dict[str, Any]:
     if not weighted_terms:
         return {"query": query, "count": 0, "engine": "knowledgeflow-bm25-synonym-v2", "results": []}
 
-    notes, _, _, _ = _build_graph_maps(store.vault)
     docs: list[dict[str, Any]] = []
     df: Counter[str] = Counter()
+    ascii_terms = {tok for tok, weight in weighted_terms if weight == 1.0 and tok.isascii() and tok.isalnum()}
 
+    query_terms = {tok for tok, _ in weighted_terms}
+    n_docs = 0
+    total_length = 0
     for rel, info in notes.items():
         fields = info["fields"]
         status = info["status"].lower()
@@ -421,42 +428,50 @@ def search_vault(store: Store, query: str, limit: int = 12) -> dict[str, Any]:
 
         title = info["title"]
         summary = info["summary"]
+        title_zh = field_str(fields, "title_zh").strip()
+        summary_zh = field_str(fields, "summary_zh").strip()
         tags_text = " ".join(field_list(fields, "tags") + field_list(fields, "aliases"))
-        content = f"{title}\n{tags_text}\n{summary}\n{info['body'][:4000]}"
-        toks = extract_tokens(content)
-        if not toks:
+        content = _normalize_search_text(f"{title}\n{title_zh}\n{tags_text}\n{summary}\n{summary_zh}\n{info['body'][:4000]}")
+        tf = Counter(_tokens(content))
+        exact_words = ascii_terms.intersection(re.findall(r"[a-z0-9]+", content)) if ascii_terms else set()
+        # Treat hyphenated prose such as "AI-powered" as a full-word occurrence of AI.
+        tf.update(exact_words.difference(tf))
+        if not tf:
             continue
-        tf = Counter(toks)
-        for unique_tok in tf:
-            df[unique_tok] += 1
+        length = sum(tf.values())
+        n_docs += 1
+        total_length += length
+        matched_tf = {tok: tf[tok] for tok in query_terms if tok in tf}
+        if not matched_tf:
+            continue
+        df.update(matched_tf.keys())
         docs.append({
             "rel": rel,
             "info": info,
-            "tf": tf,
-            "length": len(toks),
-            "title_low": title.lower(),
-            "tags_low": tags_text.lower(),
+            "tf": matched_tf,
+            "length": length,
+            "title_low": _normalize_search_text(f"{title}\n{title_zh}"),
+            "tags_low": _normalize_search_text(tags_text),
+            "exact_count": len(exact_words),
+            "translations": {key: value for key, value in (("title_zh", title_zh), ("summary_zh", summary_zh)) if value},
         })
 
-    n_docs = len(docs)
     if n_docs == 0:
         return {"query": query, "count": 0, "engine": "knowledgeflow-bm25-synonym-v2", "results": []}
 
-    avg_dl = sum(d["length"] for d in docs) / n_docs
+    avg_dl = total_length / n_docs
     k1, b = 1.4, 0.7
-    lower_q = query.lower().strip()
+    lower_q = _normalize_search_text(query).strip()
     query_tok_list = [tok for tok, _ in weighted_terms]
 
-    scored: list[dict[str, Any]] = []
+    review_date = today()
+    scored: list[tuple[int, dict[str, Any]]] = []
     for doc in docs:
         bm25 = 0.0
-        matched_base = 0
         for tok, weight in weighted_terms:
             freq = doc["tf"].get(tok, 0)
             if not freq:
                 continue
-            if weight >= 0.99:
-                matched_base += 1
             idf = math.log(1.0 + (n_docs - df[tok] + 0.5) / (df[tok] + 0.5))
             denom = freq + k1 * (1.0 - b + b * (doc["length"] / avg_dl))
             bm25 += weight * idf * ((freq * (k1 + 1.0)) / denom)
@@ -479,16 +494,23 @@ def search_vault(store: Store, query: str, limit: int = 12) -> dict[str, Any]:
         rag_priority = info["rag_priority"].lower()
         auto_ingested = bool(fields.get("auto_ingested")) or status == "published"
         quality_labels: list[str] = []
-        if status == "needs-verification":
+        if (status == "needs-verification"
+                or field_str(fields, "verification") in {"unverified", "partial", "pending"}
+                or field_str(fields, "claim_review_status") == "evidence-required"
+                or field_str(fields, "claim_citation_status") == "pending"):
             quality_labels.append("待核验")
             score *= 0.78
-        elif auto_ingested or rag_priority == "secondary":
-            quality_labels.append("自动来源卡(仅代表来源陈述)")
+        if auto_ingested or rag_priority == "secondary":
+            quality_labels.append("自动来源卡(仅代表来源陈述)" if auto_ingested else "次级检索资料")
             score *= 0.82
+        next_review = field_str(fields, "next_review")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", next_review) and next_review <= review_date:
+            quality_labels.append("已到复核日期")
+            score *= 0.85
         if info["fields"].get("as_of"):
             quality_labels.append(f"基准日:{info['fields']['as_of']}")
 
-        scored.append({
+        scored.append((doc["exact_count"], {
             "source": doc["rel"],
             "title": info["title"],
             "status": info["status"],
@@ -496,32 +518,37 @@ def search_vault(store: Store, query: str, limit: int = 12) -> dict[str, Any]:
             "quality_labels": quality_labels,
             "score": round(score, 2),
             "summary": info["summary"],
-            "snippet": extract_snippet(info["body"], query_tok_list),
             "sources": field_list(fields, "sources")[:3],
             "related": field_list(fields, "related")[:3],
-        })
+            **doc["translations"],
+        }))
 
-    scored.sort(key=lambda item: item["score"], reverse=True)
+    scored.sort(key=lambda match: (match[0], match[1]["score"]), reverse=True)
+    results = [item for _, item in scored[:max(0, limit)]]
+    for item in results:
+        item["snippet"] = extract_snippet(notes[item["source"]]["body"], query_tok_list)
     return {
         "query": query,
         "count": len(scored),
         "engine": "knowledgeflow-bm25-synonym-v2",
-        "results": scored[:limit],
+        "results": results,
     }
 
 
 def context_pack(store: Store, query: str, budget: int = 4000, limit: int = 6) -> dict[str, Any]:
     """Pack search results into a character-bounded summary + evidence bundle."""
+    budget = max(0, budget)
     res = search_vault(store, query, limit=limit)
     results = res.get("results", [])
     per_item_cap = max(320, budget // max(1, min(limit, len(results) or 1)))
 
-    lines = [
-        f"# Context Pack: `{query}`",
-        f"- 检索命中：`{res.get('count', 0)}` 条 · 打包预算：`{budget}` 字符 · 引擎：`{res.get('engine', '')}`",
-        "",
-    ]
-    used_chars = sum(len(x) + 1 for x in lines)
+    markdown = (
+        f"# Context Pack: `{query}`\n"
+        f"- 检索命中：`{res.get('count', 0)}` 条 · 打包预算：`{budget}` 字符 · 引擎：`{res.get('engine', '')}`\n"
+    )
+    if len(markdown) > budget:
+        heading = "# Context Pack\n"
+        markdown = heading if len(heading) <= budget else ""
     raw_total_chars = 0
     packed: list[dict[str, Any]] = []
 
@@ -530,8 +557,7 @@ def context_pack(store: Store, query: str, budget: int = 4000, limit: int = 6) -
         abs_path = store.vault / rel
         if not abs_path.is_file():
             continue
-        raw_total_chars += len(abs_path.read_text("utf-8", errors="ignore"))
-        label_str = " / ".join(hit["quality_labels"]) if hit["quality_labels"] else "已核验或可用"
+        label_str = " / ".join(hit["quality_labels"]) if hit["quality_labels"] else "参照原始来源"
         header = f"## [{idx}] [[{rel[:-3]}|{hit['title']}]]"
         meta = f"- **状态/优先级**：`{hit['status']}` / `{hit['rag_priority']}` · **可信提示**：`{label_str}` · **Score**：`{hit['score']}`"
         sum_line = f"- **摘要**：{hit['summary'][:200]}" if hit["summary"] else ""
@@ -540,12 +566,13 @@ def context_pack(store: Store, query: str, budget: int = 4000, limit: int = 6) -
         src_line = f"- **来源**：{', '.join(hit['sources'][:2])}" if hit["sources"] else ""
         rel_line = f"- **关联**：{', '.join(hit['related'][:3])}" if hit["related"] else ""
 
-        block = [line for line in (header, meta, sum_line, snip_line, src_line, rel_line, "") if line]
-        block_len = sum(len(x) + 1 for x in block)
-        if packed and used_chars + block_len > budget:
+        block = "\n" + "\n".join(filter(None, (header, meta, sum_line, snip_line, src_line, rel_line))) + "\n"
+        if len(markdown) + len(block) > budget:
+            block = "\n" + "\n".join(filter(None, (header, meta, src_line))) + "\n"
+        if len(markdown) + len(block) > budget:
             break
-        lines.extend(block)
-        used_chars += block_len
+        markdown += block
+        raw_total_chars += len(abs_path.read_text("utf-8", errors="ignore"))
         packed.append({
             "source": rel,
             "title": hit["title"],
@@ -555,7 +582,6 @@ def context_pack(store: Store, query: str, budget: int = 4000, limit: int = 6) -
             "score": hit["score"],
         })
 
-    markdown = "\n".join(lines).strip() + "\n"
     ratio = round(len(markdown) / raw_total_chars, 3) if raw_total_chars else 0.0
     return {
         "query": query,
@@ -574,12 +600,13 @@ def challenge_proposal(store: Store, proposal: str, limit: int = 8) -> dict[str,
     config = _load_config(store)
     risk_prefixes = tuple(config.get("challenge_risk_prefixes") or DEFAULT_RISK_PREFIXES)
     q_tokens = [tok for tok, _ in expand_query_tokens(proposal, config) if len(tok) >= 2]
+    notes = _read_vault_notes(store.vault)
+    search_query = f"{proposal} 决策 风险 合规 约束"
     search_hits = {
         item["source"]: item
-        for item in search_vault(store, f"{proposal} 决策 风险 合规 约束", limit=15).get("results", [])
+        for item in _search_notes(notes, search_query, expand_query_tokens(search_query, config), limit=15)["results"]
     }
 
-    notes, _, _, _ = _build_graph_maps(store.vault)
     findings: list[dict[str, Any]] = []
     for rel, info in notes.items():
         if info["bookkeeping"]:
@@ -662,7 +689,7 @@ def challenge_proposal(store: Store, proposal: str, limit: int = 8) -> dict[str,
 def crosslink_vault(store: Store, apply: bool = False, limit: int = 120) -> dict[str, Any]:
     """Conservatively link distinct folders via configured entity anchors."""
     config = _load_config(store)
-    notes, _, _, _ = _build_graph_maps(store.vault)
+    notes = _read_vault_notes(store.vault)
     by_rel_no_ext = {rel[:-3]: rel for rel in notes}
     by_stem: dict[str, list[str]] = defaultdict(list)
     for rel in notes:

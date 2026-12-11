@@ -97,6 +97,25 @@ class AgentToolsTests(unittest.TestCase):
         cbam_hit = next(r for r in res["results"] if r["source"].endswith("001-CBAM.md"))
         self.assertIn("待核验", cbam_hit["quality_labels"])
 
+    def test_search_indexes_existing_translation_fields_and_prioritizes_complete_words(self):
+        tmp, store = self.make_vault()
+        self.addCleanup(tmp.cleanup)
+        folder = store.vault / "10-知识库/01-AI与工程"
+        (folder / "010-Exact.md").write_text(
+            '---\ntitle: "Operations"\ntitle_zh: "钢铁减排"\nsummary_zh: "产业见闻与低碳进度"\n'
+            'status: "needs-verification"\n---\nAn AI-powered agent with limited evidence.\n', "utf-8",
+        )
+        (folder / "011-Broad.md").write_text(
+            '---\ntitle: "Daily Agent"\nstatus: "active"\n---\nAn overview of daily operational work.\n', "utf-8",
+        )
+        translated = search_vault(store, "钢铁 低碳")["results"]
+        self.assertEqual(translated[0]["title_zh"], "钢铁减排")
+        self.assertEqual(translated[0]["summary_zh"], "产业见闻与低碳进度")
+        results = [item["source"] for item in search_vault(store, "ＡＩ agent")["results"]]
+        exact = "10-知识库/01-AI与工程/010-Exact.md"
+        broad = "10-知识库/01-AI与工程/011-Broad.md"
+        self.assertLess(results.index(exact), results.index(broad))
+
     def test_context_pack_respects_budget_and_compresses(self):
         tmp, store = self.make_vault()
         self.addCleanup(tmp.cleanup)
@@ -104,6 +123,23 @@ class AgentToolsTests(unittest.TestCase):
         self.assertGreaterEqual(res["packed_count"], 1)
         self.assertLessEqual(res["used_chars"], 1500)
         self.assertLess(res["compression_ratio"], 1.0)
+
+    def test_context_pack_counts_the_first_item_and_heading_against_budget(self):
+        tmp, store = self.make_vault()
+        self.addCleanup(tmp.cleanup)
+        for budget in (0, 12, 80, 350):
+            with self.subTest(budget=budget):
+                result = context_pack(store, "CBAM " + "extra " * 100, budget=budget)
+                self.assertEqual(result["used_chars"], len(result["markdown"]))
+                self.assertLessEqual(result["used_chars"], budget)
+
+    def test_utf8_bom_does_not_bypass_draft_isolation(self):
+        tmp, store = self.make_vault()
+        self.addCleanup(tmp.cleanup)
+        note = store.vault / "10-知识库/01-AI与工程/002-Draft.md"
+        note.write_text(note.read_text("utf-8"), "utf-8-sig")
+        result = search_vault(store, "Secret draft CBAM")
+        self.assertNotIn(note.relative_to(store.vault).as_posix(), [item["source"] for item in result["results"]])
 
     def test_challenge_surfaces_adr_and_warnings(self):
         tmp, store = self.make_vault()

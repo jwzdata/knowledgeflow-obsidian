@@ -95,7 +95,7 @@ This is a real Settings page from Obsidian 1.15.1 in English, with this vault op
 
 ![Community plugins settings: restricted mode off, KnowledgeFlow Review enabled](docs/assets/obsidian-plugin-enabled.png)
 
-“打开收件箱” on the desk opens `20-知识流入/00-流水线收件箱.md`. The counts on the desk come from `.knowledgeflow/data/status.json`. They stay at 0 until a run has candidates. An offline run with an empty ledger also shows 0.
+The desk offers “联网更新” (online update) and “离线整理” (offline maintenance) and shows the most recent online source check. “打开收件箱” opens `20-知识流入/00-流水线收件箱.md`. The counts come from `.knowledgeflow/data/status.json`. Source errors display as “—” until the first online check.
 
 ![Pipeline inbox note and the KnowledgeFlow desk](docs/assets/obsidian-inbox.png)
 
@@ -129,13 +129,16 @@ On Windows the `PYTHONPATH` separator is a semicolon. If the variable already ha
 .\kb.ps1 context-pack "CBAM 碳关税" --budget 2000
 ```
 
-On macOS and Linux the desktop plugin calls `kb.sh` through bash. On Windows, `runKbCli` in `.obsidian/plugins/knowledgeflow-review/main.js` executes `kb.sh` as the program. That plugin path was not verified here. Use the CLI above on Windows.
+The desktop plugin launches `kb.sh` with Bash on macOS and Linux and `kb.ps1` with PowerShell on Windows. Native Windows desktop verification is still pending.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `./kb.sh run` | `sync -> promote -> render -> hot-cache -> health` |
+| `./kb.sh review --view today` | Show candidates first published today. The dashboard also lists high-scoring notes awaiting review and history by failed source. |
+| `./kb.sh dataset-sync --source sse-cdfi-iron-freight` | Capture both Qingdao iron ore freight routes with units, cargo specifications and source evidence. |
+| `./kb.sh dataset-query --source sse-cdfi-iron-freight` | Read the last successful snapshot offline, optionally filtering with `--series`, `--period` and `--limit`. |
 | `./kb.sh sync` | Fetch trusted sources into the candidate ledger only |
 | `./kb.sh promote --retry-rejected` | Re-fetch detail pages for candidates rejected for a short summary, then route again |
 | `./kb.sh hot-cache` | Rebuild the non-hub note `00-导航/01-智能体热启动上下文.md` |

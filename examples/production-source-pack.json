@@ -1,6 +1,6 @@
 {
-  "pack_version": "2026-08",
-  "description": "可复制的官方 RSS/Atom 来源起始包；请在生产使用前逐一核对条款、主题和抓取频率。",
+  "pack_version": "2026-12",
+  "description": "可按 ID 选用的 RSS、Atom 与官方目录订阅。每个条目可直接加入配置的 sources。",
   "sources": [
     {
       "id": "federal-reserve-press",
@@ -122,6 +122,153 @@
       "topics": ["ai-engineering"],
       "tags": ["论文", "AI"],
       "require_keyword": true
+    },
+    {
+      "id": "cn-standard-editions",
+      "title": "全国标准信息公共服务平台 · 标准版本",
+      "authority": "国家市场监督管理总局 / 国家标准化管理委员会",
+      "tier": "A",
+      "tags": [
+        "数据质量",
+        "标准",
+        "可研"
+      ],
+      "kind": "official_index",
+      "parser": "samr-standard-editions",
+      "standard_number": "36344",
+      "url": "https://std.samr.gov.cn/search/stdPage?q=36344",
+      "homepage": "https://std.samr.gov.cn/search/stdPage?q=36344",
+      "topics": [
+        "ai-engineering"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "cninfo-600362",
+      "title": "巨潮资讯 · 江西铜业公告",
+      "authority": "深圳证券信息有限公司",
+      "tier": "A",
+      "tags": [
+        "套期保值",
+        "内控",
+        "年报"
+      ],
+      "kind": "official_index",
+      "parser": "cninfo-filings",
+      "stock": "600362,gssh0600362",
+      "market": "sse",
+      "filing_topics": [
+        "套期保值",
+        "内部控制评价报告",
+        "年度报告"
+      ],
+      "url": "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+      "homepage": "https://www.cninfo.com.cn/new/index",
+      "topics": [
+        "economy-policy"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "cninfo-000630",
+      "title": "巨潮资讯 · 铜陵有色公告",
+      "authority": "深圳证券信息有限公司",
+      "tier": "A",
+      "tags": [
+        "套期保值",
+        "内控",
+        "年报"
+      ],
+      "kind": "official_index",
+      "parser": "cninfo-filings",
+      "stock": "000630,gssz0000630",
+      "market": "szse",
+      "filing_topics": [
+        "套期保值",
+        "内部控制评价报告",
+        "年度报告"
+      ],
+      "url": "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+      "homepage": "https://www.cninfo.com.cn/new/index",
+      "topics": [
+        "economy-policy"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "google-cloud-postmortems",
+      "title": "Google Cloud · 最终事故复盘",
+      "authority": "Google Cloud",
+      "tier": "A",
+      "tags": [
+        "可靠性",
+        "复盘",
+        "架构"
+      ],
+      "kind": "official_index",
+      "parser": "gcloud-final-reports",
+      "url": "https://status.cloud.google.com/incidents.json",
+      "homepage": "https://status.cloud.google.com/summary",
+      "topics": [
+        "ai-engineering"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "metr-evaluations",
+      "title": "METR · 智能体能力评测",
+      "authority": "METR",
+      "tier": "A",
+      "tags": [
+        "AI评测",
+        "智能体"
+      ],
+      "kind": "rss",
+      "include_pattern": "^https://metr\\.org/(blog|notes)/",
+      "url": "https://metr.org/feed.xml",
+      "homepage": "https://metr.org/time-horizons/",
+      "topics": [
+        "ai-engineering"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "clinical-lymphoma-pet",
+      "title": "ClinicalTrials.gov · 淋巴瘤 PET/CT 登记",
+      "authority": "美国国家医学图书馆",
+      "tier": "A",
+      "tags": [
+        "临床研究",
+        "PET/CT",
+        "淋巴瘤"
+      ],
+      "kind": "official_index",
+      "parser": "clinical-registry",
+      "url": "https://clinicaltrials.gov/api/v2/studies?query.cond=Lymphoma&query.intr=PET%2FCT&sort=LastUpdatePostDate%3Adesc&pageSize=8&fields=NCTId%2CBriefTitle%2COverallStatus%2CLastUpdatePostDate%2CBriefSummary%2CHasResults&format=json",
+      "homepage": "https://clinicaltrials.gov/search?cond=Lymphoma&intr=PET%2FCT",
+      "topics": [
+        "general"
+      ],
+      "max_items_per_run": 2
+    },
+    {
+      "id": "rio-tinto-production",
+      "title": "力拓 · 季度生产表",
+      "authority": "Rio Tinto",
+      "tier": "A",
+      "tags": [
+        "铁矿石",
+        "生产",
+        "力拓"
+      ],
+      "kind": "official_index",
+      "parser": "rio-quarter-tables",
+      "url": "https://www.riotinto.com/invest/financial-news-performance/production",
+      "homepage": "https://www.riotinto.com/invest/financial-news-performance/production",
+      "topics": [
+        "economy-policy"
+      ],
+      "max_items_per_run": 2
     }
   ]
 }

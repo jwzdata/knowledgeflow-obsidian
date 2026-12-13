@@ -122,6 +122,11 @@ async function main() {
   app.vault.adapter.read = async file => JSON.stringify(file.endsWith("/status.json") ? legacy : online);
   await view.render();
   assert(view.contentEl.find("timeout"));
+  legacy.source_check.duration_ms = 12340;
+  legacy.source_check.slowest_fetches = [{ title: "Test Source", fetch_ms: 2010 }];
+  await view.render();
+  assert(view.contentEl.find("最近联网采集用时 12.3 秒"));
+  assert(view.contentEl.find("Test Source · 列表读取 2.0 秒"));
   for (const [button, args] of [["今日入库", ["--view", "today"]], ["高分待抽检", ["--view", "priority"]], ["查看历史条目", ["--source", "test"]]]) {
     await view.contentEl.button(button).events.click();
     const call = cliCalls.at(-1);

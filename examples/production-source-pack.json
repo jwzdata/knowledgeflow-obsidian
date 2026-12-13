@@ -124,6 +124,21 @@
       "require_keyword": true
     },
     {
+      "id": "nfra-news",
+      "title": "国家金融监督管理总局 · 监管动态",
+      "authority": "国家金融监督管理总局",
+      "tier": "A",
+      "tags": ["官方来源", "金融监管"],
+      "kind": "official_index",
+      "parser": "nfra-news",
+      "url": "https://www.nfra.gov.cn/cbircweb/static/itemDoc/915/getDocListByItemid_18_1_PUBLISHDATE",
+      "homepage": "https://www.nfra.gov.cn/",
+      "topics": ["economy-policy"],
+      "topic_keywords": ["金融监管", "银行", "保险", "信贷", "风险", "资本"],
+      "require_keyword": true,
+      "max_items_per_run": 2
+    },
+    {
       "id": "cn-standard-editions",
       "title": "全国标准信息公共服务平台 · 标准版本",
       "authority": "国家市场监督管理总局 / 国家标准化管理委员会",

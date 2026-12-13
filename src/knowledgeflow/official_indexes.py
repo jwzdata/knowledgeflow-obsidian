@@ -22,6 +22,50 @@ def entry(title, url, summary, published="", basis="official-index-reported"):
     )
 
 
+def _nfra_data(payload):
+    response = json.loads(payload)
+    if not isinstance(response, dict) or response.get("rptCode") != 200 or not isinstance(response.get("data"), dict):
+        raise ValueError("金融监管总局接口返回异常")
+    return response["data"]
+
+
+def nfra_news(payload, source):
+    rows = _nfra_data(payload).get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("金融监管总局监管动态列表为空或格式变化")
+    articles = {}
+    for row in rows:
+        doc_id = str(row.get("docId", ""))
+        title = clean(row.get("docSubtitle") or "")
+        if not re.fullmatch(r"[1-9][0-9]*", doc_id) or not title:
+            raise ValueError("金融监管总局监管动态缺少文章编号或标题")
+        published = date.fromisoformat((row.get("publishDate") or "").split(" ")[0])
+        # Keep the official redirect URL so stripping fragments cannot collapse different articles.
+        url = f"https://www.nfra.gov.cn/cn/view/pages/ItemDetail.html?docId={doc_id}&itemId=915"
+        articles.setdefault(doc_id, entry(title, url, clean(row.get("docSummary") or ""), published.isoformat()))
+    return list(articles.values())
+
+
+def nfra_summary(item, fetch):
+    match = re.fullmatch(
+        r"https://www\.nfra\.gov\.cn/cn/view/pages/ItemDetail\.html\?docId=([0-9]+)&itemId=915", item["url"]
+    )
+    if not match:
+        raise ValueError("金融监管总局文章链接与监管动态栏目不符")
+    doc_id = match[1]
+    payload = fetch(f"https://www.nfra.gov.cn/cbircweb/static/doc/{doc_id}/getDocById", timeout=10, accept="application/json")
+    doc = _nfra_data(payload)
+    if str(doc.get("docId")) != doc_id:
+        raise ValueError("金融监管总局正文编号与列表不符")
+    body = re.sub(r"<(head|script|style|noscript)\b[^>]*>.*?</\1>", "", doc.get("docClob") or "", flags=re.I | re.S)
+    # Inline formatting can split one decimal or year across several spans.
+    blocks = re.split(r"</(?:p|div|tr|h[1-6])>|<br\s*/?>", body, flags=re.I)
+    summary = "\n\n".join(text for text in map(clean, blocks) if text)
+    if not summary:
+        raise ValueError("金融监管总局文章缺少正文")
+    return summary[:3600]
+
+
 def standards(payload, source):
     document = payload.decode("utf-8")
     results = []
@@ -214,6 +258,7 @@ def rio_tables(payload, source):
 
 
 READERS = {
+    "nfra-news": nfra_news,
     "samr-standard-editions": standards,
     "cninfo-filings": filings,
     "gcloud-final-reports": postmortems,

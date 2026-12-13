@@ -315,6 +315,14 @@ class KnowledgeFlowView extends ItemView {
       card.createEl("span", { text: label });
     }
 
+    if (Number.isFinite(sourceCheck?.duration_ms)) {
+      const details = root.createEl("details", { cls: "kf-panel" });
+      details.createEl("summary", { text: `最近联网采集用时 ${(sourceCheck.duration_ms / 1000).toFixed(1)} 秒` });
+      for (const row of sourceCheck.slowest_fetches || []) {
+        details.createEl("p", { text: `${row.title || row.source_id} · 列表读取 ${(row.fetch_ms / 1000).toFixed(1)} 秒` });
+      }
+    }
+
     if (sourceCheck?.errors?.length) {
       const details = root.createEl("details", { cls: "kf-panel kf-errors" });
       details.createEl("summary", { text: `查看 ${sourceCheck.errors.length} 个异常来源` });

@@ -7,8 +7,10 @@ import html
 import json
 import os
 import re
+import shutil
 import ssl
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -18,7 +20,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Literal
+
+from .source_fetch import ordered_fetch
+
 
 USER_AGENT = "KnowledgeFlow-Obsidian/2.0 (+https://github.com/jwzdata/knowledgeflow-obsidian)"
 TRACKING_KEYS = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"}
@@ -46,11 +51,19 @@ def save_json(path: Path, value: Any) -> None:
     _replace_text(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
-def load_jsonl(path: Path) -> list[dict[str, Any]]:
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     try:
-        return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip()]
+        handle = path.open(encoding="utf-8")
     except FileNotFoundError:
-        return []
+        return
+    with handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    return list(iter_jsonl(path))
 
 
 def append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -68,16 +81,38 @@ def save_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     _replace_text(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
 
 
-def _replace_text(path: Path, text: str) -> None:
+@contextmanager
+def _atomic_output(path: Path, mode: str, **options):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     temporary = Path(name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, mode, **options) as handle:
+            yield handle
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _replace_text(path: Path, text: str) -> None:
+    with _atomic_output(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _extend_candidates(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Publish additions atomically and preserve the bytes of historical records."""
+    with _atomic_output(path, "wb") as destination:
+        if path.exists():
+            with path.open("rb") as source:
+                shutil.copyfileobj(source, destination, length=1024 * 1024)
+                if source.tell():
+                    source.seek(-1, os.SEEK_END)
+                    if source.read(1) != b"\n":
+                        destination.write(b"\n")
+        for row in rows:
+            destination.write((json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+        destination.flush()
+        os.fsync(destination.fileno())
 
 
 def canonical_url(value: str) -> str:
@@ -328,17 +363,21 @@ def _detail_fallback_enabled(source: dict[str, Any]) -> bool:
     return bool(source.get("detail_fallback", source.get("kind") in {"html", "html_detail"}))
 
 
+def _needs_detail(item: dict[str, Any], source: dict[str, Any], policy: dict[str, Any]) -> bool:
+    minimum = int(policy.get("detail_fallback_min_summary_chars", 80))
+    return _detail_fallback_enabled(source) and len(item.get("summary", "")) < minimum
+
+
 def _enrich_item_summary(item: dict[str, str], source: dict[str, Any], config: dict[str, Any]) -> tuple[dict[str, str], str]:
     policy = config.get("policy", {})
-    minimum = int(policy.get("detail_fallback_min_summary_chars", 80))
-    if not _detail_fallback_enabled(source) or len(item.get("summary", "")) >= minimum:
+    if not _needs_detail(item, source, policy):
         return item, "not-needed"
     summary = fetch_detail_summary(
         item.get("url", ""),
         timeout=int(policy.get("detail_fallback_timeout", 15)),
         limit=int(policy.get("detail_fallback_summary_limit", 1600)),
     )
-    if not summary:
+    if not summary or len(summary.strip()) <= len(item.get("summary", "").strip()):
         return item, "failed"
     enriched = dict(item)
     enriched["summary"] = summary
@@ -354,12 +393,14 @@ def _enrich_item_summary(item: dict[str, str], source: dict[str, Any], config: d
 def _topic_for(item: dict[str, str], source: dict[str, Any], config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     haystack = f"{item.get('title', '')} {item.get('summary', '')}".casefold()
     allowed = set(source.get("topics", []))
+    source_terms = source.get("topic_keywords") if len(allowed) == 1 else None
     best: tuple[int, dict[str, Any], list[str]] | None = None
     fallback = config["topics"][-1]
     for topic in config["topics"]:
-        keywords = [word for word in topic.get("keywords", []) if keyword_matches(haystack, word)]
         if allowed and topic["id"] not in allowed:
             continue
+        terms = source_terms or topic.get("keywords", [])
+        keywords = [word for word in terms if keyword_matches(haystack, word)]
         rank = len(keywords)
         if best is None or rank > best[0]:
             best = (rank, topic, keywords)
@@ -412,10 +453,9 @@ def _candidate_from_feed(item: dict[str, Any], entry: dict[str, Any],
 
 
 def sync(store: Store, *, offline: bool = False) -> dict[str, Any]:
+    started = time.monotonic()
     config = store.config()
     ledger = store.data / "candidates.jsonl"
-    existing = load_jsonl(ledger)
-    seen = {row.get("id") for row in existing}
     deferred_path = store.data / "deferred_sources.json"
     deferred = load_json(deferred_path, {})
     new_rows: list[dict[str, Any]] = []
@@ -423,19 +463,23 @@ def sync(store: Store, *, offline: bool = False) -> dict[str, Any]:
     detail_fallbacks = 0
     detail_failures = 0
     active_sources = [source for source in config["sources"] if source.get("active", True)]
+    seen = {row.get("id") for row in iter_jsonl(ledger)} if active_sources and not offline else set()
     global_limit = int(config["policy"].get("max_items_per_source", 8))
-    for source in active_sources:
+    if offline:
+        results = [{"source_id": src["id"], "title": src["title"], "status": "offline", "new": 0}
+                   for src in active_sources]
+    workers = config["policy"].get("source_fetch_workers", 4)
+    listings = ordered_fetch(active_sources if not offline else [], lambda src, _: fetch_source_items(src), workers)
+    for source, listing in listings:
         source_id = source["id"]
-        result = {"source_id": source_id, "title": source["title"], "status": "offline" if offline else "pending", "new": 0}
-        if offline:
-            results.append(result)
-            continue
-
+        result = {"source_id": source_id, "title": source["title"], "new": 0, "fetch_ms": listing.elapsed_ms}
         limit = min(global_limit, int(source.get("max_items_per_run", global_limit)))
         pending = {entry["id"]: entry for entry in deferred.get(source_id, [])}
         try:
-            items = fetch_source_items(source)
-            discovered_at = utc_now()
+            if listing.error is not None:
+                raise listing.error
+            items = listing.value
+            discovered_at = listing.started_at
             for item in items:
                 url = item.get("url", "")
                 if not url or not item.get("title"):
@@ -457,10 +501,15 @@ def sync(store: Store, *, offline: bool = False) -> dict[str, Any]:
                     continue
                 if result["new"] >= limit:
                     break
-                item, detail_status = _enrich_item_summary(entry["item"], source, config)
+                if source.get("parser") == "nfra-news" and source.get("kind") == "official_index":
+                    from .official_indexes import nfra_summary
+
+                    item = dict(entry["item"], summary=nfra_summary(entry["item"], _fetch))
+                else:
+                    item, detail_status = _enrich_item_summary(entry["item"], source, config)
+                    detail_fallbacks += detail_status == "enriched"
+                    detail_failures += detail_status == "failed"
                 row = _candidate_from_feed(item, entry, source, config)
-                detail_fallbacks += detail_status == "enriched"
-                detail_failures += detail_status == "failed"
                 new_rows.append(row)
                 seen.add(candidate_id)
                 del pending[candidate_id]
@@ -476,13 +525,15 @@ def sync(store: Store, *, offline: bool = False) -> dict[str, Any]:
         results.append(result)
 
     if new_rows:
-        save_jsonl(ledger, [*existing, *new_rows])
+        _extend_candidates(ledger, new_rows)
     if not offline and (deferred or deferred_path.exists()):
         save_json(deferred_path, deferred)
     report = {
         "ran_at": utc_now(),
         "offline": offline,
         "sources": len(results),
+        "sources_checked": 0 if offline else len(results),
+        "duration_ms": round((time.monotonic() - started) * 1000),
         "source_errors": sum(r["status"] == "error" for r in results),
         "new_candidates": len(new_rows),
         "deferred_candidates": sum(
@@ -510,7 +561,10 @@ def _source_status(store: Store) -> dict[str, Any]:
     if not online and latest.get("offline") is False:
         online = latest
     errors = online.get("source_errors", 0)
-    state = "error" if errors else "ok" if online.get("sources") else "unchecked"
+    checked = online.get("sources_checked", online.get("sources", 0))
+    state = "error" if errors else "ok" if checked else "unchecked"
+    timed = [row for row in online.get("results", []) if row.get("source_id") and isinstance(row.get("fetch_ms"), int)]
+    slowest = sorted(timed, key=lambda row: row["fetch_ms"], reverse=True)[:3]
     return {
         "source_errors": errors,
         "deferred_candidates": latest.get("deferred_candidates", online.get("deferred_candidates", 0)),
@@ -518,7 +572,10 @@ def _source_status(store: Store) -> dict[str, Any]:
             "errors": [row for row in online.get("results", []) if row.get("status") == "error"],
             "state": state,
             "checked_at": online.get("ran_at"),
-            "sources": online.get("sources", 0),
+            "sources": checked,
+            "duration_ms": online.get("duration_ms"),
+            "slowest_fetches": [{"source_id": row["source_id"], "title": row.get("title", row["source_id"]),
+                                "fetch_ms": row["fetch_ms"]} for row in slowest],
             "latest_mode": "offline" if latest.get("offline") else "online" if latest else None,
         },
     }
@@ -526,7 +583,7 @@ def _source_status(store: Store) -> dict[str, Any]:
 
 def _decisions(store: Store) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
-    for row in load_jsonl(store.data / "decisions.jsonl"):
+    for row in iter_jsonl(store.data / "decisions.jsonl"):
         latest[row["candidate_id"]] = row
     return latest
 
@@ -613,7 +670,12 @@ sources: [{_yaml_string(candidate['url'])}]
 '''
 
 
-def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False) -> dict[str, Any]:
+def promote(
+    store: Store, *, dry_run: bool = False, retry_rejected: bool = False,
+    run_mode: Literal["online", "offline"] | None = None,
+) -> dict[str, Any]:
+    """Standalone promotion reads local data unless an explicit retry permits detail access."""
+    retry_rejected = retry_rejected and run_mode != "offline"
     config = store.config()
     policy = config["policy"]
     min_score = float(policy.get("min_score", 68))
@@ -624,35 +686,55 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
     candidates: list[dict[str, Any]] = []
     retry_events: list[dict[str, Any]] = []
     changed_candidates = False
+    waiting_for_detail: set[str] = set()
     for index, row in enumerate(candidate_rows):
-        prior = decisions.get(row["id"])
-        if prior is None or prior.get("decision") == "requeued":
-            candidates.append(row)
+        prior = decisions.get(row["id"], {})
+        state = prior.get("decision")
+        retry = state == "rejected" and retry_rejected
+        if state not in {None, "requeued"} and not retry:
             continue
-        if not retry_rejected or prior.get("decision") != "rejected":
-            continue
+        if state == "requeued" and prior.get("mode") == "offline-detail":
+            waiting_for_detail.add(row["id"])
         source = sources.get(row.get("source_id"), {})
-        enriched, detail_status = _enrich_item_summary(row, source, config)
-        if detail_status == "enriched":
-            candidates.append(enriched)
-            retry_events.append({"candidate_id": row["id"], "decision": "requeued", "mode": "auto-retry", "reason": "自动补抓详情页摘要后重试", "decided_at": utc_now()})
-            candidate_rows[index] = enriched
-            changed_candidates = True
+        resume = (row["id"] in waiting_for_detail and run_mode == "online" and source.get("active", True)
+                  and row.get("url") and len(row.get("summary", "")) < min_summary)
+        if resume or retry:
+            enriched, detail_status = _enrich_item_summary(row, source, config)
+            if detail_status == "enriched":
+                row = enriched
+                candidate_rows[index] = row
+                changed_candidates = True
+                if retry:
+                    retry_events.append({"candidate_id": row["id"], "decision": "requeued", "mode": "auto-retry",
+                                         "reason": "自动补抓详情页摘要后重试", "decided_at": utc_now()})
+            elif retry:
+                continue
+        candidates.append(row)
     candidates.sort(key=lambda row: row.get("quality", {}).get("overall", 0), reverse=True)
     limit = int(policy.get("max_promotions_per_run", 24))
     promoted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     decision_rows: list[dict[str, Any]] = [*retry_events]
     next_numbers: dict[str, int] = {}
+    awaiting_detail = 0
     for candidate in candidates:
         reasons = []
         if float(candidate["quality"].get("overall", 0)) < min_score:
             reasons.append(f"score<{min_score:g}")
-        if len(candidate.get("summary", "")) < min_summary:
+        short_summary = len(candidate.get("summary", "")) < min_summary
+        if short_summary:
             reasons.append(f"summary<{min_summary}")
         source = sources.get(candidate.get("source_id"), {})
         if source.get("require_keyword") and not candidate.get("quality", {}).get("keyword_hits"):
             reasons.append("required-topic-keyword-missing")
+        previously_deferred = candidate["id"] in waiting_for_detail
+        if (short_summary and len(reasons) == 1 and (run_mode == "offline" or previously_deferred)
+                and source.get("active", True) and candidate.get("url") and _needs_detail(candidate, source, policy)):
+            awaiting_detail += 1
+            if not previously_deferred:
+                decision_rows.append({"candidate_id": candidate["id"], "decision": "requeued", "mode": "offline-detail",
+                                      "reason": "离线摘要不足，等待联网补抓详情", "decided_at": utc_now()})
+            continue
         if reasons:
             rejected.append({"id": candidate["id"], "title": candidate["title"], "reasons": reasons})
             decision_rows.append({"candidate_id": candidate["id"], "decision": "rejected", "reason": ",".join(reasons), "decided_at": utc_now()})
@@ -683,6 +765,7 @@ def promote(store: Store, *, dry_run: bool = False, retry_rejected: bool = False
         "requeued": len(retry_events),
         "promoted": len(promoted),
         "rejected": len(rejected),
+        "awaiting_detail": awaiting_detail,
         "deferred": max(0, len(candidates) - len(promoted) - len(rejected)),
         "items": promoted,
         "rejected_items": rejected,
@@ -704,6 +787,8 @@ def render_dashboard(store: Store) -> dict[str, Any]:
     source_summary = "尚无联网检查记录"
     if source_check["state"] != "unchecked":
         source_summary = f"{source_status['source_errors']} / {source_check['sources']} 异常（{source_check['checked_at']}）"
+    if source_check["duration_ms"] is not None:
+        source_summary += f" · 采集用时 {source_check['duration_ms'] / 1000:.1f} 秒"
     if source_check["latest_mode"] == "offline":
         source_summary += " · 最近一次为离线运行"
     if source_status["deferred_candidates"]:
@@ -762,7 +847,7 @@ def run(store: Store, *, offline: bool = False, retry_rejected: bool = False) ->
     from .agent_tools import build_hot_cache
 
     sync_report = sync(store, offline=offline)
-    promote_report = promote(store, retry_rejected=retry_rejected and not offline)
+    promote_report = promote(store, retry_rejected=retry_rejected, run_mode="offline" if offline else "online")
     dashboard = render_dashboard(store)
     hot_cache = build_hot_cache(store)
     health_report = health(store)

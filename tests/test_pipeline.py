@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from threading import Event, Lock
 from unittest.mock import patch
 
 from knowledgeflow.pipeline import (
@@ -105,6 +106,97 @@ class PipelineTest(unittest.TestCase):
         note = (store.vault / result["items"][0]["path"]).read_text("utf-8")
         self.assertIn('title_zh: "智能体框架"', note)
         self.assertIn('summary_zh: "可搜索的中文摘要"', note)
+
+    def test_parallel_listings_preserve_source_order_and_duplicate_ownership(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        template = config["sources"][0]
+        config["sources"] = [dict(template, id=name, title=name, url=f"https://{name}.test/feed")
+                             for name in ("first", "second", "broken")]
+        save_json(store.config_file, config)
+        second_ready = Event()
+
+        def fetch(source):
+            if source["id"] == "first" and not second_ready.wait(3):
+                raise AssertionError("different hosts should overlap")
+            if source["id"] == "broken":
+                raise TimeoutError("source timeout")
+            if source["id"] == "second":
+                second_ready.set()
+            return [{"title": name, "summary": "evidence " * 30, "url": f"https://article.test/{name}"}
+                    for name in ("shared", source["id"])]
+
+        with patch("knowledgeflow.pipeline.fetch_source_items", side_effect=fetch) as read:
+            report = sync(store)
+            offline = sync(store, offline=True)
+            self.assertEqual(read.call_count, 3)
+        rows = load_jsonl(store.data / "candidates.jsonl")
+        self.assertEqual([(r["title"], r["source_id"]) for r in rows],
+                         [("shared", "first"), ("first", "first"), ("second", "second")])
+        self.assertEqual([r["status"] for r in report["results"]], ["ok", "ok", "error"])
+        self.assertEqual((report["sources_checked"], report["source_errors"], offline["sources_checked"]), (3, 1, 0))
+        self.assertTrue(all(r["fetch_ms"] >= 0 for r in report["results"]))
+        status = render_dashboard(store)["source_check"]
+        self.assertEqual((status["state"], status["latest_mode"], status["sources"]), ("error", "offline", 3))
+        self.assertEqual(status["duration_ms"], report["duration_ms"])
+        times = [row["fetch_ms"] for row in status["slowest_fetches"]]
+        self.assertEqual(times, sorted(times, reverse=True))
+
+    def test_slow_first_listing_leaves_work_for_the_other_reader(self):
+        from knowledgeflow.source_fetch import ordered_fetch
+
+        sources = [{"id": i, "url": f"https://host-{i}.test/feed"} for i in range(3)]
+        third_started = Event()
+
+        def read(source, _):
+            if source["id"] == 0 and not third_started.wait(2):
+                raise TimeoutError("third listing could not start while the first was waiting")
+            if source["id"] == 2:
+                third_started.set()
+            return source["id"]
+
+        outcomes = [outcome for _, outcome in ordered_fetch(sources, read, workers=2)]
+        self.assertEqual([outcome.error for outcome in outcomes], [None] * 3)
+        self.assertEqual([outcome.value for outcome in outcomes], [0, 1, 2])
+
+    def test_listing_worker_limits_and_host_serialization(self):
+        from knowledgeflow.source_fetch import ordered_fetch
+        sources = [{"id": i, "url": f"https://{host}.test/{i}"} for i, host in enumerate(("a", "a", "b", "b"))]
+        first_started, other_started = Event(), Event()
+        guard = Lock()
+        active_hosts = set()
+        collisions = []
+
+        def fetch(source, _):
+            host = source["url"].split("/")[2]
+            with guard:
+                if host in active_hosts:
+                    collisions.append(host)
+                active_hosts.add(host)
+            try:
+                if source["id"] == 0:
+                    first_started.set()
+                    if not other_started.wait(3):
+                        raise AssertionError("other host never ran")
+                if source["id"] == 2:
+                    if not first_started.wait(3):
+                        raise AssertionError("first host never ran")
+                    other_started.set()
+                return source["id"]
+            finally:
+                with guard:
+                    active_hosts.discard(host)
+
+        results = [outcome for _, outcome in ordered_fetch(sources, fetch, 4)]
+        self.assertEqual([row.error for row in results], [None] * 4)
+        self.assertEqual([row.value for row in results], list(range(4)))
+        self.assertEqual(collisions, [])
+        self.assertEqual([row.value for _, row in ordered_fetch(sources, lambda src, _: src["id"], 1)], list(range(4)))
+        for invalid in (0, 9, True, "4", 1.5):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                list(ordered_fetch(sources, fetch, invalid))
+
     def make_store(self):
         temp = tempfile.TemporaryDirectory()
         vault = Path(temp.name)
@@ -303,6 +395,67 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(report["deferred"], 1)
         self.assertEqual(render_dashboard(store)["pending"], 1)
         self.assertEqual(promote(store)["items"][0]["id"], second["id"])
+
+    def test_offline_short_candidate_resumes_on_an_online_run_without_duplicate_notes(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        config["sources"][0]["detail_fallback"] = True
+        save_json(store.config_file, config)
+        row = {**self.candidate(), "summary": "A short excerpt"}
+        append_jsonl(store.data / "candidates.jsonl", [row])
+        ledger = store.data / "decisions.jsonl"
+        with patch("knowledgeflow.pipeline.fetch_source_items", return_value=[]), \
+             patch("knowledgeflow.pipeline.fetch_detail_summary", side_effect=AssertionError("unexpected request")):
+            first = run(store, offline=True, retry_rejected=True)
+            self.assertEqual((first["promote"]["awaiting_detail"], first["dashboard"]["pending"]), (1, 1))
+            self.assertEqual(first["promote"]["rejected"], 0)
+            self.assertEqual(load_jsonl(ledger)[0]["mode"], "offline-detail")
+            decisions = ledger.read_bytes()
+            run(store, offline=True)
+            self.assertEqual(promote(store)["awaiting_detail"], 1)
+            self.assertEqual(promote(store, retry_rejected=True)["awaiting_detail"], 1)
+            self.assertEqual(ledger.read_bytes(), decisions)
+
+        detail = self.candidate()["summary"]
+        with patch("knowledgeflow.pipeline.fetch_source_items", return_value=[]), \
+             patch("knowledgeflow.pipeline.fetch_detail_summary", side_effect=["", "tiny", detail]) as fetch:
+            for _ in range(2):
+                unavailable = run(store)
+                self.assertEqual(unavailable["promote"]["awaiting_detail"], 1)
+                self.assertEqual(unavailable["dashboard"]["pending"], 1)
+                self.assertEqual(ledger.read_bytes(), decisions)
+                self.assertEqual(load_jsonl(store.data / "candidates.jsonl")[0]["summary"], row["summary"])
+            complete = run(store)
+            self.assertEqual((complete["promote"]["promoted"], complete["dashboard"]["pending"]), (1, 0))
+            self.assertEqual(run(store)["promote"]["promoted"], 0)
+            self.assertEqual(fetch.call_count, 3)
+        self.assertEqual([e["decision"] for e in load_jsonl(ledger)], ["requeued", "published"])
+        self.assertEqual(len(list((store.vault / row["topic_directory"]).glob("*.md"))), 1)
+
+    def test_offline_keeps_other_filter_decisions_and_only_defers_fetchable_details(self):
+        temp, store = self.make_store()
+        self.addCleanup(temp.cleanup)
+        config = store.config()
+        config["sources"][0]["detail_fallback"] = True
+        config["sources"].append({**config["sources"][0], "id": "no-detail", "detail_fallback": False})
+        save_json(store.config_file, config)
+        base = {**self.candidate(), "summary": "short"}
+        items = [{**base, "id": "low", "quality": {"overall": 5}},
+                 {**base, "id": "unsupported", "source_id": "no-detail"},
+                 {**base, "id": "missing-url", "url": ""},
+                 {**base, "id": "removed"}, {**base, "id": "rejected"}, {**base, "id": "published"}]
+        append_jsonl(store.data / "candidates.jsonl", items)
+        ledger = store.data / "decisions.jsonl"
+        old = [{"candidate_id": state, "decision": state} for state in ("removed", "rejected", "published")]
+        old[-1]["path"] = "10-kb/ai/previously-published.md"
+        append_jsonl(ledger, old)
+        with patch("knowledgeflow.pipeline.fetch_detail_summary", side_effect=AssertionError("unexpected request")):
+            report = run(store, offline=True, retry_rejected=True)["promote"]
+        self.assertEqual(report["awaiting_detail"], 0)
+        self.assertEqual({item["id"] for item in report["rejected_items"]}, {"low", "unsupported", "missing-url"})
+        self.assertEqual(load_jsonl(ledger)[:len(old)], old)
+        self.assertEqual(len(load_jsonl(ledger)), len(items))
 
     def test_dry_run_simulates_sequential_numbers(self):
         temp, store = self.make_store()

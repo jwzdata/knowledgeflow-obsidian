@@ -30,6 +30,7 @@
     "min_summary_chars": 60,
     "max_age_days": 730,
     "max_items_per_source": 8,
+    "source_fetch_workers": 4,
     "max_promotions_per_run": 24,
     "detail_fallback_min_summary_chars": 80,
     "detail_fallback_summary_limit": 1600,

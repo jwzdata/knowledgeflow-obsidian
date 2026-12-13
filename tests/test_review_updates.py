@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from knowledgeflow.agent_tools import search_vault
 from knowledgeflow.datasets import query_dataset, sync_dataset
-from knowledgeflow.pipeline import Store, append_jsonl, fetch_source_items
+from knowledgeflow.pipeline import Store, append_jsonl, fetch_source_items, load_jsonl, run, save_json, sync
 from knowledgeflow.review import candidates
 
 
@@ -93,6 +93,47 @@ class ReviewUpdateTests(unittest.TestCase):
                 [i["title"] for i in fetch_source_items({"url": source["url"], "include_pattern": "/blog/"})],
                 ["A"],
             )
+
+    def test_nfra_reads_only_due_documents_and_recovers_from_mismatched_body(self):
+        root = Path(__file__).resolve().parents[1]
+        pack = json.loads((root / "examples/production-source-pack.json").read_text("utf-8"))
+        source = next(s for s in pack["sources"] if s["id"] == "nfra-news")
+        config = json.loads((root / ".knowledgeflow/config.json").read_text("utf-8"))
+        config["sources"] = [dict(source, max_items_per_run=1)]
+        save_json(self.store.config_file, config)
+        today = date.today().isoformat()
+        row = {"docId": 18, "docSubtitle": "监管动态", "publishDate": today + " 18:30:00"}
+        listing = json.dumps({"rptCode": 200, "data": {"rows": [row, row, dict(row, docId=19)]}}).encode()
+
+        def body(doc_id):
+            text = "<head><title>网站导航</title></head><p>银行占比<span>4</span><span>4.9%</span></p>"
+            doc = {"docId": doc_id, "docClob": text + "<p>公开信息摘录。</p>" * 12}
+            return json.dumps({"rptCode": 200, "data": doc}).encode()
+
+        responses = [listing, body(18), listing, body(99), listing, body(19), listing]
+        with patch("knowledgeflow.pipeline._fetch", side_effect=responses) as fetch:
+            first = run(self.store)
+            self.assertEqual((first["promote"]["promoted"], first["sync"]["deferred_candidates"]), (1, 1))
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(run(self.store, offline=True)["promote"]["promoted"], 0)
+            self.assertEqual(fetch.call_count, 2)
+            failed = sync(self.store)
+            self.assertEqual((failed["source_errors"], failed["new_candidates"], failed["deferred_candidates"]), (1, 0, 1))
+            self.assertEqual(run(self.store)["promote"]["promoted"], 1)
+            self.assertEqual(sync(self.store)["new_candidates"], 0)
+            self.assertEqual(fetch.call_count, 7)
+        records = load_jsonl(self.store.data / "candidates.jsonl")
+        self.assertEqual([r["url"].split("?")[1] for r in records], ["docId=18&itemId=915", "docId=19&itemId=915"])
+        self.assertEqual(records[0]["published_at"], today)
+        self.assertEqual(records[0]["publication_date_basis"], "official-index-reported")
+        self.assertEqual(records[0]["quality"]["keyword_hits"], ["银行"])
+        self.assertTrue(records[0]["summary"].startswith("银行占比44.9%"))
+
+    def test_nfra_rejects_missing_or_invalid_listings(self):
+        source = {"kind": "official_index", "parser": "nfra-news", "url": "https://example.test"}
+        for payload in (b"<html></html>", b'{"rptCode":500}', b'{"rptCode":200,"data":{"rows":[]}}'):
+            with patch("knowledgeflow.pipeline._fetch", return_value=payload), self.assertRaises(ValueError):
+                fetch_source_items(source)
 
     def test_snapshot_replay_revision_and_failed_capture_preserve_last_good_data(self):
         source = "cftc-cot-copper"

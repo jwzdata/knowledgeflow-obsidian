@@ -4,7 +4,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .agent_tools import parse_fields
-from .pipeline import Store, load_jsonl
+from .pipeline import Store, iter_jsonl
 
 
 def note_path(vault: Path, relative: str) -> Path | None:
@@ -19,7 +19,7 @@ def note_path(vault: Path, relative: str) -> Path | None:
 def candidates(store: Store, view: str, source: str, offset: int, limit: int) -> dict:
     first_publication = {}
     decisions = {}
-    for event in load_jsonl(store.data / "decisions.jsonl"):
+    for event in iter_jsonl(store.data / "decisions.jsonl"):
         identifier = event["candidate_id"]
         decisions[identifier] = event
         if event["decision"] == "published" and event.get("decided_at"):
@@ -28,7 +28,7 @@ def candidates(store: Store, view: str, source: str, offset: int, limit: int) ->
 
     rows = []
     local_today = date.today()
-    for item in load_jsonl(store.data / "candidates.jsonl"):
+    for item in iter_jsonl(store.data / "candidates.jsonl"):
         if source and item["source_id"] != source:
             continue
         identifier = item["id"]
